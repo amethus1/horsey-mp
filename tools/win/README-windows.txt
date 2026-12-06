@@ -38,8 +38,10 @@ Windows and Mac players can be in the same session.
 
 The parts that reach into the game itself (reading your own race screen, entering
 your horses, the map and trucks, money, bets and trading) use addresses inside the
-game's program that have only been worked out for the Mac (Apple silicon) build.
-The Windows game is a different program, so the mod checks for it and switches
-those parts off rather than touch the wrong memory. hook.log says which are off.
-Mapping them for the Windows build is the next step (the memory scanner, "scan" and
-"peek" commands in src/scan.c, works on Windows for that).
+game's program. They have been worked out for the Steam build of the Windows game
+(build 27098912) as well as the Mac one: racing on the main track and the Old
+track, the Paddock, other players' trucks on the map, money, and trading animals
+and tools all work. The mod checks that the game is that build, and on any other
+build it switches those parts off rather than touch the wrong memory (hook.log
+says so). After a game update they need mapping again (the memory scanner, "scan"
+and "peek" commands in src/scan.c, works on Windows for that).
