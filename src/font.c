@@ -8,9 +8,10 @@
 #include "font.h"
 
 #include "hmp.h"
+#include "plat.h"
 
-#include <mach-o/dyld.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 SDL_Texture *hmp_tex_by_hash(uint64_t hash); // hook.c
@@ -26,20 +27,36 @@ static Glyph g_glyph[256];
 static int8_t g_kern[128][128];
 static int g_loaded; // 0 not tried, 1 ok, -1 failed
 
+// The font file: HMP_FONT, else where the game keeps it. On macOS that is the app's
+// Resources folder; on Windows the game's folder, or a data folder in it.
+static FILE *open_font_file(void) {
+  const char *env = getenv("HMP_FONT");
+  if (env && *env) return fopen(env, "rb");
+  char exe[1024];
+  if (!plat_exe_path(exe, sizeof exe)) return NULL;
+  char *slash = plat_last_sep(exe); // .../Contents/MacOS/Crispr, or ...\Crispr.exe
+  if (!slash) return NULL;
+  *slash = 0;
+  static const char *const k_dirs[] = {"../Resources/", "", "Resources/", "resources/", "data/",
+                                       "Data/", "assets/", "res/"};
+  for (size_t i = 0; i < sizeof k_dirs / sizeof k_dirs[0]; i++) {
+    char path[1200];
+    snprintf(path, sizeof path, "%s/%scapy_bold.crf", exe, k_dirs[i]);
+    FILE *f = fopen(path, "rb");
+    if (f) {
+      hmp_log("font: %s", path);
+      return f;
+    }
+  }
+  return NULL;
+}
+
 static void load(void) {
   if (g_loaded) return;
   g_loaded = -1;
-  char exe[1024];
-  uint32_t n = sizeof exe;
-  if (_NSGetExecutablePath(exe, &n) != 0) return;
-  char *slash = strrchr(exe, '/'); // .../Contents/MacOS/Crispr
-  if (!slash) return;
-  *slash = 0;
-  char path[1100];
-  snprintf(path, sizeof path, "%s/../Resources/capy_bold.crf", exe);
-  FILE *f = fopen(path, "rb");
+  FILE *f = open_font_file();
   if (!f) {
-    hmp_log("font: cannot open %s", path);
+    hmp_log("font: cannot find capy_bold.crf next to the game (HMP_FONT=path sets it)");
     return;
   }
   static uint8_t b[65536];

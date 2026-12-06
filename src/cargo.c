@@ -21,6 +21,7 @@
 // and has the game build a new animal from them, then gives it a record of its own.
 #include "cargo.h"
 
+#include "game.h"
 #include "hmp.h"
 
 #include <stdio.h>
@@ -29,10 +30,50 @@
 
 uintptr_t hmp_game_base(void); // hook.c
 
-#define G_GAME 0x1202e8
+#if defined(_WIN32)
+// The Windows build (Horsey.exe, x64, MSVC): the same objects, found the same way.
+// Its std::string is 32 bytes (libc++'s is 24), so a record is 0x10 longer and its
+// fields after the two strings sit 0x10 further on; an animal's and the trailer's
+// fields after their first string sit 0x10 further on too (the kind string at +0x188
+// starts 8 later). The stream keeps its start and position first, then the vector.
+#define G_TRAILER 0x4613f0
+#define G_REGISTRY 0x45fe70
+#define G_STREAM 0x439578 // start, position, then begin, end, cap
+#define S_BEGIN 2
+#define S_END 3
+#define S_CAP 4
+#define S_START 0
+#define S_POS 1
+#define F_SAVE 0x7c520
+#define F_LOAD 0x7c860
+#define F_ANIMAL 0xcce60   // constructor (returns the animal)
+#define F_REG_ADD 0xeaa60  // (flag, +0x44, +0x64, parent, parent) -> index
+#define F_REG_NAME 0xead70 // (index, const std::string *)
+#define F_TOOLBAR 0x1439e0 // rebuilds the tool buttons (leaf, game object in rcx)
+#define F_NEW 0x308cc0     // operator new
+#define F_ALLOC 0x28ed0    // the standard allocator's allocate (32-byte aligned when large)
+#define F_DELETE 0x308cfc  // operator delete (pointer, size)
+#define ANIMAL_SIZE 0x498
+#define REC_SIZE 0x88
+#define REC_WIN 0x40 // the record's flags, parents and results: 0x30 bytes from here
+#define TR_ANIMALS 0x130
+#define TR_PICK1 0x148 // pointers at animals in it (or nothing)
+#define TR_PICK2 0x160
+#define TR_INDEX1 0x174 // indexes into it (-1 none)
+#define TR_INDEX2 0x178
+#define AN_KIND 0x188
+#define AN_RECORD 0x1f8
+#define AN_AGE 0x1fc
+#define AN_MAX_AGE 0x200
+#else
 #define G_TRAILER 0x11f2c8
 #define G_REGISTRY 0x126658
 #define G_STREAM 0x11f2d0 // begin, end, cap, start, position: five words in a row
+#define S_BEGIN 0
+#define S_END 1
+#define S_CAP 2
+#define S_START 3
+#define S_POS 4
 #define F_SAVE 0x16160
 #define F_LOAD 0x16394
 #define F_ANIMAL 0x2c6f8
@@ -42,7 +83,17 @@ uintptr_t hmp_game_base(void); // hook.c
 #define F_TOOLBAR 0x3ecc0 // rebuilds the tool buttons from the item slots (leaf, game object in x0)
 #define ANIMAL_SIZE 0x480
 #define REC_SIZE 0x78
+#define REC_WIN 0x30
 #define TR_ANIMALS 0x120
+#define TR_PICK1 0x138
+#define TR_PICK2 0x150
+#define TR_INDEX1 0x164
+#define TR_INDEX2 0x168
+#define AN_KIND 0x180
+#define AN_RECORD 0x1e8
+#define AN_AGE 0x1ec
+#define AN_MAX_AGE 0x1f0
+#endif
 #define PACK_MAGIC 0x31414d48u // "HMA1"
 
 // Instructions that must be as in the build this was worked out on: the calls to
@@ -77,8 +128,13 @@ static const struct {
 
 __attribute__((unused)) static int g_ok = -1;
 
+// cargo_ok: the game object (money, the truck, its position) is where game.h says.
+// calls_ok: the game's own functions above can be called (animals, tools): worked
+// out for the Mac build only so far.
 bool cargo_ok(void) {
-#if !defined(__aarch64__)
+#if defined(_WIN32)
+  return game_build_known();
+#elif !defined(__aarch64__)
   return false;
 #else
   if (g_ok >= 0) return g_ok == 1;
@@ -96,7 +152,61 @@ bool cargo_ok(void) {
 #endif
 }
 
+static bool calls_ok(void) {
+#if defined(__aarch64__) || defined(_WIN32)
+  return cargo_ok();
+#else
+  return false;
+#endif
+}
+
 static uint64_t at(uint32_t off) { return (uint64_t)hmp_game_base() + off; }
+
+// Memory the game may free or grow (the stream's buffer, an animal, the trailer's
+// vector) comes from the game's own allocator, so that the game can let go of it.
+#if defined(_WIN32)
+static void *game_alloc(size_t n) { return ((void *(*)(size_t))at(F_ALLOC))(n); }
+static void game_free(void *p, size_t n) {
+  if (!p) return;
+  if (n >= 0x1000) { // as the standard allocator does: the real block is noted before
+    p = ((void **)p)[-1];
+    n += 0x27;
+  }
+  ((void (*)(void *, size_t))at(F_DELETE))(p, n);
+}
+static void *animal_alloc(void) { return ((void *(*)(size_t))at(F_NEW))(ANIMAL_SIZE); }
+#else
+static void *game_alloc(size_t n) { return malloc(n); }
+static void game_free(void *p, size_t n) {
+  (void)n;
+  free(p);
+}
+static void *animal_alloc(void) { return malloc(ANIMAL_SIZE); }
+#endif
+
+// vector<Animal *>::push_back
+static void push_animal(uint64_t *vec, void *an) {
+#if defined(_WIN32)
+  uint64_t *b = (uint64_t *)vec[0], *e = (uint64_t *)vec[1], *c = (uint64_t *)vec[2];
+  if (e < c) {
+    *e = (uint64_t)an;
+    vec[1] += 8;
+    return;
+  }
+  size_t n = (size_t)(e - b), cap = (size_t)(c - b), want = cap ? cap + cap / 2 : 4;
+  if (want < n + 1) want = n + 1;
+  uint64_t *nb = game_alloc(want * 8);
+  if (n) memcpy(nb, b, n * 8);
+  nb[n] = (uint64_t)an;
+  game_free(b, cap * 8);
+  vec[0] = (uint64_t)nb;
+  vec[1] = (uint64_t)(nb + n + 1);
+  vec[2] = (uint64_t)(nb + want);
+#else
+  typedef void (*PushFn)(void *vec, void *const *value);
+  ((PushFn)at(F_PUSH))(vec, &an);
+#endif
+}
 
 static uint64_t rd64(uint64_t a) {
   uint64_t v = 0;
@@ -108,6 +218,30 @@ static int32_t rd32(uint64_t a, int32_t dflt) {
   return scan_read(a, &v, 4) ? v : dflt;
 }
 
+#if defined(_WIN32)
+// An MSVC std::string (32 bytes: the text or a pointer to it, its size, its capacity;
+// the text is inside while the capacity is 15).
+static void read_str(uint64_t a, char *out, size_t n) {
+  uint8_t s[32], tmp[64];
+  out[0] = 0;
+  if (!scan_read(a, s, sizeof s)) return;
+  uint64_t len, cap;
+  memcpy(&len, s + 16, 8);
+  memcpy(&cap, s + 24, 8);
+  const uint8_t *p = s;
+  if (len > cap) return;
+  if (cap > 15) {
+    uint64_t ptr;
+    memcpy(&ptr, s, 8);
+    if (len >= sizeof tmp) len = sizeof tmp - 1;
+    if (!scan_read(ptr, tmp, len)) return;
+    p = tmp;
+  }
+  if (len >= n) len = n - 1;
+  memcpy(out, p, len);
+  out[len] = 0;
+}
+#else
 // A libc++ std::string (24 bytes; the top bit of the last byte marks a long one).
 static void read_str(uint64_t a, char *out, size_t n) {
   uint8_t s[24], tmp[64];
@@ -129,6 +263,7 @@ static void read_str(uint64_t a, char *out, size_t n) {
   memcpy(out, p, len);
   out[len] = 0;
 }
+#endif
 
 // The trailer's animals: up to max pointers, and where its vector is. -1 unknown.
 static int trailer_animals(uint64_t *out, int max, uint64_t *trailer) {
@@ -163,13 +298,13 @@ static uint64_t record(int idx) {
 }
 
 static void animal_name(uint64_t a, char *out, size_t n) {
-  uint64_t r = record(rd32(a + 0x1e8, -1));
+  uint64_t r = record(rd32(a + AN_RECORD, -1));
   out[0] = 0;
   if (r) read_str(r, out, n);
 }
 
 int cargo_list(CargoAnimal *out, int max) {
-  if (!cargo_ok()) return 0;
+  if (!calls_ok()) return 0;
   uint64_t a[CARGO_MAX * 2];
   if (max > CARGO_MAX * 2) max = CARGO_MAX * 2;
   int n = trailer_animals(a, max, NULL);
@@ -180,9 +315,9 @@ int cargo_list(CargoAnimal *out, int max) {
     c->key = key_of(a[i]);
     animal_name(a[i], c->name, sizeof c->name);
     char kind[6] = {0};
-    scan_read(a[i] + 0x180, kind, sizeof kind);
+    scan_read(a[i] + AN_KIND, kind, sizeof kind);
     for (int k = 0; k < 6 && kind[k] >= ' ' && kind[k] < 127; k++) c->kind[k] = kind[k];
-    int age = rd32(a[i] + 0x1ec, -1), mx = rd32(a[i] + 0x1f0, -1);
+    int age = rd32(a[i] + AN_AGE, -1), mx = rd32(a[i] + AN_MAX_AGE, -1);
     c->age = age >= 0 && age < 255 ? (uint8_t)age : 255;
     c->max_age = mx >= 0 && mx < 255 ? (uint8_t)mx : 255;
     if (!c->name[0]) snprintf(c->name, sizeof c->name, "%s", c->kind[0] ? c->kind : "animal");
@@ -202,8 +337,8 @@ const char *cargo_item_name(int i, int n) {
 }
 
 static uint64_t item_slot(int i) {
-  uint64_t g = rd64(at(G_GAME));
-  return g && i >= 0 && i < ITEMS ? g + 0x328 + 8 * (uint64_t)(i + 1) : 0;
+  uint64_t g = calls_ok() ? rd64(at(GAME_G)) : 0; // changing a tool needs F_TOOLBAR
+  return g && i >= 0 && i < ITEMS ? g + GAME_SLOTS + 8 * (uint64_t)(i + 1) : 0;
 }
 
 int cargo_item_get(int i) {
@@ -219,8 +354,8 @@ int cargo_item_get(int i) {
 // The game builds its tool bar from the slots when a scene starts; rebuild it now,
 // as the game itself does after buying or using a tool.
 static void toolbar_refresh(void) {
-  uint64_t g = rd64(at(G_GAME));
-  if (g && cargo_ok()) ((void (*)(uint64_t))at(F_TOOLBAR))(g);
+  uint64_t g = rd64(at(GAME_G));
+  if (g && calls_ok()) ((void (*)(uint64_t))at(F_TOOLBAR))(g);
 }
 
 bool cargo_item_add(int i, int delta) {
@@ -249,58 +384,62 @@ bool cargo_item_forget(int i) {
 typedef struct __attribute__((packed)) {
   uint32_t magic;
   char name[24];
-  uint8_t rec[0x30]; // the record's bytes 0x30 .. 0x60 (flags, parents, results)
+  uint8_t rec[0x30]; // the record's flags, parents and results (0x30 bytes from REC_WIN)
   uint16_t len;      // the game's save of the animal follows
 } PackHdr;
 
 typedef void (*AnimalFn)(void *animal);
 typedef int (*RegAddFn)(int flag, int a34, int a54, int parent1, int parent2);
 typedef void (*RegNameFn)(int idx, const void *std_string);
-typedef void (*PushFn)(void *vec, void *const *value);
 
 enum { SCRATCH = 1 << 16 };
 
+// The stream's five words, by what they are (their order differs between builds).
+static void stream_set(uint64_t *st, uint8_t *buf, size_t len) {
+  st[S_BEGIN] = st[S_START] = st[S_POS] = (uint64_t)buf;
+  st[S_END] = st[S_CAP] = (uint64_t)buf + len;
+}
+
 int cargo_pack(uint32_t key, uint8_t *buf, int cap) {
-  if (!cargo_ok() || cap < (int)sizeof(PackHdr)) return -1;
+  if (!calls_ok() || cap < (int)sizeof(PackHdr)) return -1;
   uint64_t a = find_animal(key);
   if (!a) return -1;
   PackHdr h;
   memset(&h, 0, sizeof h);
   h.magic = PACK_MAGIC;
   animal_name(a, h.name, sizeof h.name);
-  uint64_t r = record(rd32(a + 0x1e8, -1));
-  if (!r || !scan_read(r + 0x30, h.rec, sizeof h.rec)) { // no record: as the game makes one
+  uint64_t r = record(rd32(a + AN_RECORD, -1));
+  if (!r || !scan_read(r + REC_WIN, h.rec, sizeof h.rec)) { // no record: as the game makes one
     memset(h.rec, 0, sizeof h.rec);
     int32_t none = -1;
     memcpy(h.rec + 0x24, &none, 4);
   }
-  uint8_t *s = malloc(SCRATCH);
+  uint8_t *s = game_alloc(SCRATCH);
   if (!s) return -1;
   uint64_t *st = (uint64_t *)at(G_STREAM), saved[5];
   memcpy(saved, st, sizeof saved);
-  st[0] = st[3] = st[4] = (uint64_t)s;
-  st[1] = st[2] = (uint64_t)s + SCRATCH;
+  stream_set(st, s, SCRATCH);
   ((AnimalFn)at(F_SAVE))((void *)a);
-  uint64_t len = st[4] - st[3];
-  bool moved = st[0] != (uint64_t)s; // the game grew the buffer (it never should)
-  if (moved) free((void *)st[0]);    // ... and freed ours
+  uint64_t len = st[S_POS] - st[S_START];
+  bool moved = st[S_BEGIN] != (uint64_t)s; // the game grew the buffer (it never should)
+  if (moved) game_free((void *)st[S_BEGIN], st[S_CAP] - st[S_BEGIN]); // ... and freed ours
   memcpy(st, saved, sizeof saved);
   int total = (int)sizeof h + (int)len;
   if (moved || len == 0 || len > 0xffff || total > cap) {
     hmp_log("cargo: could not pack %s (%llu bytes%s)", h.name, (unsigned long long)len, moved ? ", moved" : "");
-    if (!moved) free(s);
+    if (!moved) game_free(s, SCRATCH);
     return -1;
   }
   h.len = (uint16_t)len;
   memcpy(buf, &h, sizeof h);
   memcpy(buf + sizeof h, s, len);
-  free(s);
+  game_free(s, SCRATCH);
   return total;
 }
 
 bool cargo_remove(uint32_t key) {
   uint64_t t, a[4096];
-  int n = cargo_ok() ? trailer_animals(a, 4096, &t) : -1;
+  int n = calls_ok() ? trailer_animals(a, 4096, &t) : -1;
   int i = 0;
   while (i < n && !(a[i] && key_of(a[i]) == key)) i++;
   if (n <= 0 || i >= n) return false;
@@ -309,10 +448,10 @@ bool cargo_remove(uint32_t key) {
   uint64_t *b = (uint64_t *)vec[0];
   memmove(b + i, b + i + 1, (size_t)(n - i - 1) * 8);
   vec[1] -= 8;
-  uint64_t *p138 = (uint64_t *)(t + 0x138), *p150 = (uint64_t *)(t + 0x150);
-  if (*p138 == gone) *p138 = 0;
-  if (*p150 == gone) *p150 = 0;
-  int32_t *ix[2] = {(int32_t *)(t + 0x164), (int32_t *)(t + 0x168)};
+  uint64_t *pick1 = (uint64_t *)(t + TR_PICK1), *pick2 = (uint64_t *)(t + TR_PICK2);
+  if (*pick1 == gone) *pick1 = 0;
+  if (*pick2 == gone) *pick2 = 0;
+  int32_t *ix[2] = {(int32_t *)(t + TR_INDEX1), (int32_t *)(t + TR_INDEX2)};
   for (int k = 0; k < 2; k++) {
     if (*ix[k] == i) *ix[k] = -1;
     else if (*ix[k] > i) (*ix[k])--;
@@ -326,29 +465,27 @@ bool cargo_remove(uint32_t key) {
 bool cargo_unpack(const uint8_t *buf, int len, char name[16]) {
   PackHdr h;
   if (name) name[0] = 0;
-  if (!cargo_ok() || len < (int)sizeof h) return false;
+  if (!calls_ok() || len < (int)sizeof h) return false;
   memcpy(&h, buf, sizeof h);
   if (h.magic != PACK_MAGIC || (int)sizeof h + h.len != len || !h.len) return false;
   h.name[sizeof h.name - 1] = 0;
   uint64_t t = rd64(at(G_TRAILER));
   if (!t) return false;
-  uint8_t *s = malloc(h.len);
-  void *an = malloc(ANIMAL_SIZE);
-  if (!s || !an) {
-    free(s);
-    free(an);
+  uint8_t *s = game_alloc(h.len);
+  void *an = animal_alloc();
+  if (!s || !an) { // (the game's allocator throws rather than fail; this is for malloc)
+    game_free(s, h.len);
     return false;
   }
   memcpy(s, buf + sizeof h, h.len);
   uint64_t *st = (uint64_t *)at(G_STREAM), saved[5];
   memcpy(saved, st, sizeof saved);
-  st[0] = st[3] = st[4] = (uint64_t)s;
-  st[1] = st[2] = (uint64_t)s + h.len;
+  stream_set(st, s, h.len);
   ((AnimalFn)at(F_ANIMAL))(an);
   ((AnimalFn)at(F_LOAD))(an);
-  uint64_t used = st[4] - st[3];
+  uint64_t used = st[S_POS] - st[S_START];
   memcpy(st, saved, sizeof saved);
-  free(s);
+  game_free(s, h.len);
   // (On failure the half-made animal is not freed: it went through the game's
   // constructor and load, which may have handed parts of it to other game objects, so
   // freeing it could crash the game later. 1 KB, in a case that should not happen.)
@@ -362,16 +499,24 @@ bool cargo_unpack(const uint8_t *buf, int len, char name[16]) {
   int idx = ((RegAddFn)at(F_REG_ADD))(flag, a34, a54, -1, -1);
   uint64_t r = record(idx);
   if (r) {
-    memcpy((uint8_t *)r + 0x40, h.rec + 0x10, 0x14); // results (not the parents, who
-    memcpy((uint8_t *)r + 0x58, h.rec + 0x28, 0x08); // are in the giver's register)
-    uint8_t str[24] = {0};
+    memcpy((uint8_t *)r + REC_WIN + 0x10, h.rec + 0x10, 0x14); // results (not the parents,
+    memcpy((uint8_t *)r + REC_WIN + 0x28, h.rec + 0x28, 0x08); // who are in the giver's register)
     size_t nl = strnlen(h.name, 15);
+#if defined(_WIN32)
+    uint8_t str[32] = {0}; // MSVC: the text inside, its size, capacity 15
+    memcpy(str, h.name, nl);
+    uint64_t sz = nl, cp = 15;
+    memcpy(str + 16, &sz, 8);
+    memcpy(str + 24, &cp, 8);
+#else
+    uint8_t str[24] = {0}; // libc++: the text inside, its size in the last byte
     memcpy(str, h.name, nl);
     str[23] = (uint8_t)nl;
+#endif
     ((RegNameFn)at(F_REG_NAME))(idx, str);
   }
-  *(int32_t *)((uint8_t *)an + 0x1e8) = r ? idx : -1;
-  ((PushFn)at(F_PUSH))((void *)(t + TR_ANIMALS), &an);
+  *(int32_t *)((uint8_t *)an + AN_RECORD) = r ? idx : -1;
+  push_animal((uint64_t *)(t + TR_ANIMALS), an);
   if (name) snprintf(name, 16, "%s", h.name);
   hmp_log("cargo: %s is in the trailer now (record %d, %u bytes)", h.name, idx, h.len);
   return true;

@@ -14,7 +14,7 @@ OUT := build/tests
 # map.c is compiled by tests/test_map.c, and mp.c and trade.c by tests/test_mp.c (to
 # reach their statics); hook.c (the interposing) and net.c (sockets) are stubbed.
 TEST_SRC := $(wildcard tests/*.c)
-MOD_SRC := src/race.c src/font.c src/cargo.c src/view.c src/scan.c \
+MOD_SRC := src/race.c src/font.c src/cargo.c src/view.c src/scan.c src/plat.c \
            src/proto.c src/session.c src/records.c src/panel.c
 
 .PHONY: test clean-tests
@@ -24,7 +24,7 @@ test: $(OUT)/hmp_tests
 
 $(OUT)/hmp_tests: $(TEST_SRC) $(MOD_SRC) $(wildcard src/*.c src/*.h tests/*.h)
 	@mkdir -p $(OUT)
-	$(CC) $(CFLAGS) -o $@ $(TEST_SRC) $(MOD_SRC)
+	$(CC) $(CFLAGS) -o $@ $(TEST_SRC) $(MOD_SRC) -lm
 
 clean-tests:
 	rm -rf $(OUT)

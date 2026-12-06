@@ -4,8 +4,15 @@
 #include <stddef.h>
 #include <stdint.h>
 
+// printf-style checking (MinGW's GCC needs gnu_printf for C99 formats such as %zu)
+#if defined(__MINGW32__) && !defined(__clang__)
+#define HMP_PRINTF(f, a) __attribute__((format(gnu_printf, f, a)))
+#else
+#define HMP_PRINTF(f, a) __attribute__((format(printf, f, a)))
+#endif
+
 // hook.c
-__attribute__((format(printf, 1, 2))) void hmp_log(const char *fmt, ...);
+HMP_PRINTF(1, 2) void hmp_log(const char *fmt, ...);
 const char *hmp_home(void);
 uint64_t hmp_frame(void);
 

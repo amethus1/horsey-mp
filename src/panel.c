@@ -59,7 +59,7 @@ typedef struct {
 } Toast;
 static Toast g_toast[TOAST_N]; // newest first
 
-static void toast(int kind, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
+static void toast(int kind, const char *fmt, ...) HMP_PRINTF(2, 3);
 static void toast(int kind, const char *fmt, ...) {
   memmove(&g_toast[1], &g_toast[0], sizeof g_toast[0] * (TOAST_N - 1));
   va_list ap;

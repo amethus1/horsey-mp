@@ -1,6 +1,7 @@
 // What the mod draws itself (src/view.c): the shared race, and a small UI toolkit
 // for the multiplayer panel.
 #pragma once
+#include "hmp.h"
 #include "race.h"
 #include "sdl_min.h"
 
@@ -47,16 +48,16 @@ bool ui_dry(void);
 void ui_rect(float x, float y, float w, float h, Rgba c);
 // size: glyph height in UI units (8 = the normal size). Returns the text's width.
 float ui_text(float x, float y, float size, Rgba c, const char *fmt, ...)
-    __attribute__((format(printf, 5, 6)));
+    HMP_PRINTF(5, 6);
 // The same with a dark shadow under it (over the bright track).
 float ui_text_shadow(float x, float y, float size, Rgba c, const char *fmt, ...)
-    __attribute__((format(printf, 5, 6)));
+    HMP_PRINTF(5, 6);
 // At most max_w wide: cut short with ".." (the font is proportional).
 float ui_text_fit(float x, float y, float size, Rgba c, float max_w, const char *fmt, ...)
-    __attribute__((format(printf, 6, 7)));
+    HMP_PRINTF(6, 7);
 float ui_text_w(float size, const char *s);
 // A small coloured label (size 8 text). Returns its width.
-float ui_pill(float x, float y, Rgba bg, Rgba fg, const char *fmt, ...) __attribute__((format(printf, 5, 6)));
+float ui_pill(float x, float y, Rgba bg, Rgba fg, const char *fmt, ...) HMP_PRINTF(5, 6);
 enum { BTN_NORMAL, BTN_PRIMARY, BTN_DANGER, BTN_TAB };
 bool ui_button(float x, float y, float w, float h, const char *label, bool on, bool enabled);
 bool ui_button_style(float x, float y, float w, float h, const char *label, int style, bool on, bool enabled);
@@ -73,5 +74,5 @@ void ui_frame(float x, float y, float w, float h, float thickness, Rgba c);
 void ui_clip(float x, float y, float w, float h);
 void ui_unclip(void);
 // A tip by the mouse, drawn over everything by ui_tooltip_draw at the end of the frame.
-void ui_tooltip(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+void ui_tooltip(const char *fmt, ...) HMP_PRINTF(1, 2);
 void ui_tooltip_draw(SDL_Renderer *r, int out_w, int out_h);

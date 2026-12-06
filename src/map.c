@@ -11,6 +11,7 @@
 #include "map.h"
 
 #include "font.h"
+#include "game.h"
 #include "hmp.h"
 
 #include <math.h>
@@ -22,7 +23,6 @@ uintptr_t hmp_game_base(void);                               // hook.c
 uint64_t hmp_tex_hash(const SDL_Texture *t);                 // hook.c
 SDL_Texture *hmp_tex_by_hash(uint64_t hash);                 // hook.c
 
-#define MAP_TRUCK 0x450c8 // the game's function drawing the player's truck
 #define VIEW_W 320.0f
 #define MAX_CALLS 4
 #define MAX_VERTS 6
@@ -93,6 +93,19 @@ static float g_mx = -1, g_my = -1;  // the mouse, output px
 static double ms_now(void) { return (double)SDL_GetTicksNS() / 1e6; }
 
 static bool build_ok(void) {
+#if defined(_WIN32)
+  if (g_ok < 0) {
+    g_ok = game_build_known();
+    if (g_ok) hmp_log("map: game build recognised");
+  }
+  return g_ok == 1;
+#elif !defined(__aarch64__)
+  // the offsets are the Apple-silicon game's (one instruction is checked, which other
+  // builds' code could match by chance): off on every other build
+  if (g_ok < 0) hmp_log("map: the map offsets are for the Apple-silicon game, no trucks on the map");
+  g_ok = 0;
+  return false;
+#endif
   if (g_ok >= 0) return g_ok == 1;
   uintptr_t base = hmp_game_base();
   uint32_t ins = 0;
@@ -130,8 +143,8 @@ static void new_frame(SDL_Renderer *r) {
   int w = 0, h = 0;
   SDL_GetCurrentRenderOutputSize(r, &w, &h);
   g_scale = w > 0 ? (float)w / VIEW_W : 0;
-  g_cam_ok = g_scale > 0 && read_f2("Crispr+1202e8,fc", &g_cam_x, &g_cam_y);
-  g_pos_ok = read_f2("Crispr+1202e8,2f8,28", &g_pos_x, &g_pos_y);
+  g_cam_ok = g_scale > 0 && read_f2(PATH_CAMERA, &g_cam_x, &g_cam_y);
+  g_pos_ok = read_f2(PATH_TRUCK_XY, &g_pos_x, &g_pos_y);
 }
 
 // ---------------------------------------------------------------- the others

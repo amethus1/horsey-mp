@@ -174,7 +174,7 @@ void send_sure(uint32_t to, int type, const void *body, size_t len) {
     if (g_sure[i].first_ms < m->first_ms) m = &g_sure[i]; // all busy: the oldest goes
   }
   memset(m, 0, sizeof *m);
-  if (!g_sure_no) g_sure_no = arc4random() | 1; // not 0, and new after a restart
+  if (!g_sure_no) g_sure_no = plat_random32() | 1; // not 0, and new after a restart
   m->msg = g_sure_no++;
   m->type = (uint8_t)type;
   m->len = (uint16_t)len;

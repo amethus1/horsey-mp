@@ -47,7 +47,7 @@ bool trading(uint32_t id) { // in a trade that is asked or open
 
 void host_trades(int64_t now) {
   static uint32_t next_id;
-  if (!next_id) next_id = (arc4random() % 100000u) * 1000u + 1;
+  if (!next_id) next_id = (plat_random32() % 100000u) * 1000u + 1;
   State *s = &g_st;
   for (int i = 0; i < TRADES; i++) {
     Trade *t = &s->trade[i];
@@ -251,7 +251,7 @@ void loans_save(void) {
   fwrite(&n, 4, 1, f);
   fwrite(&sz, 4, 1, f);
   fwrite(g_loan, sizeof g_loan, 1, f);
-  if (fclose(f) == 0) rename(tmp, path);
+  if (fclose(f) == 0) plat_replace(tmp, path);
 }
 
 void loans_load(void) {

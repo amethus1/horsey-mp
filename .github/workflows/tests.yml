@@ -22,3 +22,75 @@ jobs:
 
       - name: Longer fuzz, new seed each run
         run: HMP_FUZZ_ITERS=300000 HMP_FUZZ_SEED=${{ github.run_id }} make test
+
+  windows-build:
+    # The Windows mod, cross-built with MinGW-w64 (build-windows.sh), and what the
+    # Windows test needs (tools/win/test/build.sh).
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install MinGW-w64
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq mingw-w64 zip
+
+      - name: Build the mod for Windows
+        run: ./build-windows.sh
+
+      - name: Build the Windows tests
+        run: tools/win/test/build.sh
+
+      - name: Keep the Windows package
+        uses: actions/upload-artifact@v4
+        with:
+          name: HorseyMP-windows
+          path: build/windows/HorseyMP
+
+      - name: Keep the test programs
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-test
+          path: build/windows/test/*.exe
+
+  windows-test:
+    # On real Windows: the unit tests, then the launcher and the mod end to end with a
+    # stand-in game and SDL's own SDL3.dll (tools/win/test/run_test.ps1).
+    needs: windows-build
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: HorseyMP-windows
+          path: build/windows/HorseyMP
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-test
+          path: build/windows/test
+
+      - name: Unit tests
+        run: build\windows\test\hmp_tests.exe
+
+      - name: Fetch SDL3.dll (SDL's latest release)
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download --repo libsdl-org/SDL --pattern 'SDL3-*-win32-x64.zip' --dir sdl
+          Expand-Archive (Get-ChildItem sdl\*.zip | Select-Object -First 1).FullName -DestinationPath sdl\x
+          $dll = Get-ChildItem sdl\x -Recurse -Filter SDL3.dll | Select-Object -First 1
+          Copy-Item $dll.FullName build\windows\test\SDL3.dll
+          Write-Output "SDL3.dll from $((Get-ChildItem sdl\*.zip).Name)"
+
+      - name: The loader, end to end
+        shell: pwsh
+        run: tools\win\test\run_test.ps1 -Pkg build\windows\HorseyMP -Game build\windows\test
+
+      - name: Keep the test's logs and screenshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-test-run
+          path: build/windows/HorseyMP/run
