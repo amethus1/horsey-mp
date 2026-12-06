@@ -101,15 +101,14 @@ into it and lets it run. The same environment variables as `tools/launch.sh` wor
 (`PLAY_AS`, `SEED`, `MUTE`, `WIN`, `HMP_*`, `FOREGROUND`). The log is
 `run\play\hook.log`. `relay.exe` is the relay server, for a Windows host.
 
-**What works on Windows:** everything the mod does on its own: the panel, hosting
-and joining (by address or room code), chat, the line-up and the shared race view
-of other players' horses, the record book. Windows and Mac players can share a
-session. **What does not, yet:** whatever reads or changes the game itself (your own
-race screen, entering horses, *Go to*, the map and trucks, money, bets, trading).
-Those use addresses inside the Apple-silicon game, and the Windows game is a
-different program: the mod switches them off there, as it does on an Intel Mac,
-rather than touch the wrong memory. Mapping them for the Windows build is the next
-step; the memory scanner (`scan`, `peek`, `watch`) and `dump` work on Windows for it.
+**What works on Windows:** the same as on the Mac (Steam build 27098912 of
+Horsey.exe; the mod checks the exe's link time stamp and size and switches the game
+parts off on any other build, rather than touch the wrong memory): the panel, hosting
+and joining, chat, your race screen, entering horses, *Go to*, the map's trucks, money,
+bets, trading, horse cards, places and genes, the world map, the wider map view, wild
+animal cards and radar, horse codes and sharing them in chat, ranches and backups.
+Windows and Mac players can share a session. The memory scanner (`scan`, `peek`,
+`watch`) and `dump` work on Windows too.
 
 How it loads: `hmp_launch.exe` creates the game's process suspended and has it call
 `LoadLibraryW` on `hmp.dll`. By then Windows has loaded `SDL3.dll` and filled in the
@@ -596,6 +595,14 @@ truck is driven with injected keys.
   `+0x11fc34` / `+0x11fc54`: px × (2 × border + 320) / window width − border (the border
   at `+0x11f2fc` / `+0x11f300`, the window's size at `+0x11805c` / `+0x118060`). So the
   wider view scales the window px after the events and puts them back for the drawing.
+- **The map on Windows** (Horsey.exe, the same build): the game object has 16 more bytes
+  before these fields: tiles at +0x278 (+0x280 width, +0x284 height), things at +0xb8,
+  zoom at +0x114, camera at +0x10c; a tile and a thing are laid out as on the Mac, a wild
+  animal's class is `Horsey+0x351410`, its kind string at the Animal's +0x188. The map's
+  drawing is +0x14ec90 (its screen clear +0x7eb80 calls SDL_RenderClear); the frame's
+  mouse conversion is +0xaa100: window px at `+0x45a0f8` / `+0x45a118`, the game's units
+  at `+0x45a0b8` / `+0x45a0d8`, the border at `+0x45a1a8` / `+0x45a1ac`, the window's
+  size at `+0x428068` / `+0x42806c`.
 - The player drives a truck with a horse trailer. The arrow keys and WASD steer it at
   1 world pixel per frame, and the camera stays centred on it.
 - **Truck position:** `Crispr+0x1202e8` holds a pointer to the main game object. At

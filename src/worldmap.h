@@ -10,7 +10,8 @@
 //                gene) get a ring and a word, and an arrow when they are near but off
 //                screen (Options: Wild radar).
 //
-// What the game keeps, read from memory (Apple-silicon build 27098912; each address is
+// What the game keeps, read from memory (Apple-silicon build 27098912, and Horsey.exe of
+// the same build with the offsets in worldmap.c; each address is
 // checked against the game's own instructions first, and everything is off on other
 // builds):
 //   game +0xa8    vector<MapThing*>: +8 kind (0 a wild animal, 1 the truck, 2 a

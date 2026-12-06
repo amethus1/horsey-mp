@@ -97,7 +97,40 @@ bool wm_edge(float sx, float sy, float w, float h, float mx, float my, float *ex
 
 // ---------------------------------------------------------------- the game's memory
 
-#if defined(__aarch64__) && defined(__APPLE__)
+#if defined(_WIN32)
+// Horsey.exe (x64, the same Steam build): the game object has 16 more bytes before these
+// fields, and the mouse's globals sit in another order. The build is checked by its link
+// time stamp and size (game_build_known), as for the rest of the Windows offsets.
+#define G_THINGS 0xb8
+#define G_TILES 0x278 // then +0x280 width, +0x284 height
+#define G_ZOOM 0x114
+#define TILE_SIZE 0x28
+#define THING_KIND 0x8
+#define THING_ID 0xc
+#define THING_XY 0x28
+#define WILD_ANIMAL 0x80
+#define WILD_VT 0x351410  // a wild animal's class (its vtable)
+#define AN_KIND_AT 0x188  // the animal's kind ("Horse"), a short string kept in place
+#define CLEAR_RA 0x7ebb9  // the screen clear (+7eb80) calls SDL_RenderClear...
+#define MAPDRAW_RA 0x14eced // ... called first thing by the map's drawing (+14ec90)
+#define MOUSE_X 0x45a0b8  // the mouse, in the game's 320 x 180 units (floats)
+#define MOUSE_Y 0x45a0d8
+#define RAW_X 0x45a0f8    // the mouse in window px (ints), as the game's events leave it...
+#define RAW_Y 0x45a118
+#define PAD_X 0x45a1a8    // ... which each frame (+aa100) become MOUSE_X, Y: px * (2 pad + 320) /
+#define PAD_Y 0x45a1ac    //     the window's size - pad (the border, in the game's units, ints)
+#define WIN_W 0x428068    // the window's size (ints)
+#define WIN_H 0x42806c
+static int g_ok = -1;
+
+static bool wm_ok(void) {
+  if (g_ok >= 0) return g_ok == 1;
+  if (!hmp_game_base()) return false;
+  g_ok = game_build_known();
+  hmp_log(g_ok ? "worldmap: game build recognised" : "worldmap: game build not recognised: no world map");
+  return g_ok == 1;
+}
+#elif defined(__aarch64__) && defined(__APPLE__)
 #define G_THINGS 0xa8
 #define G_TILES 0x268 // then +0x270 width, +0x274 height
 #define G_ZOOM 0x104
