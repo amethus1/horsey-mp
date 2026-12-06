@@ -10,10 +10,11 @@ Play
    code and Join.
 
 The launcher (hmp_launch.exe) finds the game in your Steam libraries, starts it,
-and loads the mod (hmp.dll) into it. Steam's files are never changed. The mod
-plays on its own copy of your save, in run\play\save (a copy of
-%APPDATA%\CaptainGames\Horse\save1.dat made on the first start), so your real ranch
-is never written to.
+and loads the mod (hmp.dll) into it. Steam's files are never changed. The Steam
+game has SDL built into Horsey.exe, so the mod hands the game's SDL over to the
+SDL3.dll in this folder (keep SDL3.dll and libiconv-2.dll next to hmp.dll). The mod
+plays on its own copy of your save, in run\play\save (a copy of the game's
+save\save1.dat made on the first start), so your real ranch is never written to.
 
 If the game is not found, point the launcher at it, in a Command Prompt here:
     set HORSEY_GAME_EXE=D:\SteamLibrary\steamapps\common\Horsey Game

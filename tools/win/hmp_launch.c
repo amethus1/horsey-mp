@@ -7,8 +7,8 @@
 //
 // Each NAME gets run\NAME\ next to this program, with its own save (save\), log
 // (hook.log), screenshots (shots\) and draw dumps (dumps\). The first launch seeds
-// save\ with a copy of your real save (%APPDATA%\CaptainGames\Horse\save1.dat), so
-// your real ranch is never written to.
+// save\ with a copy of your real save (save\save1.dat next to the game, or
+// %APPDATA%\CaptainGames\Horse\save1.dat), so your real ranch is never written to.
 //
 // Optional environment, as on macOS:
 //   HORSEY_GAME_EXE=C:\...\Crispr.exe   the game, when it is not found in Steam
@@ -89,13 +89,17 @@ static bool vdf_value(const char *line, const char *key, char *out, size_t cap) 
   return n > 0;
 }
 
-// The game's .exe in its folder: Crispr.exe, else the one .exe next to SDL3.dll.
+// The game's .exe in its folder: Horsey.exe (the Steam build for Windows) or
+// Crispr.exe, else the one .exe next to SDL3.dll.
 static bool exe_in(const wchar_t *dir, wchar_t *out) {
   wchar_t p[PATHN];
-  _snwprintf(p, PATHN, L"%ls\\Crispr.exe", dir);
-  if (exists(p)) {
-    wcscpy(out, p);
-    return true;
+  static const wchar_t *const names[] = {L"Horsey.exe", L"Crispr.exe"};
+  for (int i = 0; i < 2; i++) {
+    _snwprintf(p, PATHN, L"%ls\\%ls", dir, names[i]);
+    if (exists(p)) {
+      wcscpy(out, p);
+      return true;
+    }
   }
   _snwprintf(p, PATHN, L"%ls\\SDL3.dll", dir);
   if (!exists(p)) return false;
@@ -187,13 +191,17 @@ static bool copy_if_missing(const wchar_t *from, const wchar_t *to) {
   return !exists(to) && exists(from) && CopyFileW(from, to, TRUE);
 }
 
-static void seed_save(const wchar_t *home, const wchar_t *run, const wchar_t *save) {
+static void seed_save(const wchar_t *home, const wchar_t *game_dir, const wchar_t *run,
+                      const wchar_t *save) {
   wchar_t to[PATHN], from[PATHN], seed[64];
   _snwprintf(to, PATHN, L"%ls\\save1.dat", save);
   if (GetEnvironmentVariableW(L"SEED", seed, 64) && seed[0]) {
     _snwprintf(from, PATHN, L"%ls\\run\\%ls\\save\\save1.dat", home, seed);
     if (copy_if_missing(from, to)) say(L"Seeded %ls from %ls's save.", save, seed);
   }
+  // the Steam build for Windows keeps its save in "save" next to Horsey.exe
+  _snwprintf(from, PATHN, L"%ls\\save\\save1.dat", game_dir);
+  if (copy_if_missing(from, to)) say(L"Seeded %ls with a copy of your save.", save);
   wchar_t appdata[PATHN];
   if (SHGetFolderPathW(NULL, CSIDL_APPDATA, NULL, 0, appdata) == S_OK) {
     _snwprintf(from, PATHN, L"%ls\\CaptainGames\\Horse\\save1.dat", appdata);
@@ -318,7 +326,29 @@ int wmain(int argc, wchar_t **argv) {
     fwprintf(stderr, L"Horsey MP (%ls) is already running.\n", name);
     return 1;
   }
-  seed_save(home, run, save);
+  seed_save(home, game_dir, run, save);
+
+  // The Steam build for Windows has SDL3 built into Horsey.exe (no SDL3.dll next to
+  // it). Its SDL then takes its functions from the library SDL3_DYNAMIC_API names:
+  // hmp.dll, which passes the game on to the SDL3.dll in this folder with our hooks
+  // in place (src/hook.c). Either way hmp.dll needs SDL3.dll, so this folder goes
+  // first on the game's PATH.
+  {
+    wchar_t p[PATHN];
+    _snwprintf(p, PATHN, L"%ls\\SDL3.dll", game_dir);
+    if (!exists(p)) {
+      _snwprintf(p, PATHN, L"%ls\\SDL3.dll", home);
+      if (!exists(p)) {
+        fwprintf(stderr, L"SDL3.dll is missing: it goes next to hmp_launch.exe (%ls).\n", home);
+        return 1;
+      }
+      SetEnvironmentVariableW(L"SDL3_DYNAMIC_API", dll);
+    }
+    static wchar_t path[32768];
+    int n = _snwprintf(path, 32768, L"%ls;", home);
+    if (n > 0) GetEnvironmentVariableW(L"PATH", path + n, 32768 - (DWORD)n);
+    SetEnvironmentVariableW(L"PATH", path);
+  }
 
   // what the mod reads (src/hook.c, src/mp.c), the rest of our environment passed on
   wchar_t prof[PATHN], v[PATHN];

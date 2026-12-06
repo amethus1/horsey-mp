@@ -13,6 +13,7 @@
 #   hmp_launch.exe       starts the game from your Steam install with the mod
 #   Play Horsey MP.bat   double-click to play
 #   relay.exe            the relay server (tools/relay/relay.c), for Windows hosts
+#   SDL3.dll             SDL 3.4.4 or newer: the game's SDL is handed over to it
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 CC="${CC:-x86_64-w64-mingw32-gcc}"
@@ -37,6 +38,19 @@ CFLAGS=(-std=gnu11 -O2 -g -Wall -Wextra -Wno-unused-parameter -D__USE_MINGW_ANSI
 # Windows line endings, whatever the checkout has
 sed 's/\r*$/\r/' "$HERE/tools/win/Play Horsey MP.bat" > "$PKG/Play Horsey MP.bat"
 sed 's/\r*$/\r/' "$HERE/tools/win/README-windows.txt" > "$PKG/README.txt"
+# SDL3.dll (3.4.4 or newer) and what it needs: the Steam build of the game has SDL
+# built in, and the mod hands the game over to this one (see src/hook.c). From
+# SDL3_DLL, else the MinGW install (MSYS2: pacman -S mingw-w64-x86_64-sdl3).
+SDL3_DLL="${SDL3_DLL:-$(dirname "$(command -v "$CC")")/SDL3.dll}"
+if [[ -f "$SDL3_DLL" ]]; then
+  cp "$SDL3_DLL" "$PKG/"
+  for dep in libiconv-2.dll; do
+    [[ -f "$(dirname "$SDL3_DLL")/$dep" ]] && cp "$(dirname "$SDL3_DLL")/$dep" "$PKG/"
+  done
+else
+  echo "Note: no SDL3.dll found (set SDL3_DLL=path): the package needs one to run the Steam game." >&2
+fi
+
 mkdir -p "$PKG/relay"
 [[ -s "$HERE/tools/relay/default.txt" ]] && cp "$HERE/tools/relay/default.txt" "$PKG/relay/default.txt"
 
