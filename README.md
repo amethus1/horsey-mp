@@ -107,7 +107,9 @@ HMP_JOIN=192.168.1.20:47800 HMP_NAME=Carol tools/launch.sh p1              # joi
 The host's Mac must accept UDP on port 47800 (macOS may ask once). Over the internet
 without the relay, the host also forwards UDP 47800 on their router. `HMP_BIND=127.0.0.1`
 keeps a test session on one Mac. `HMP_HOST=relay` hosts through the relay and
-`HMP_JOIN=KQXB` joins a room code.
+`HMP_JOIN=KQXB` joins a room code. A host (or relay) given by name, like
+`HMP_JOIN=my.host.name:47800`, is looked up in the background, so a slow DNS does not
+freeze the game. `HMP_LOSS=20` drops 20% of the packets a copy sends, to try a bad network.
 
 Players are only heard from where they joined: the host ignores packets that claim to
 be a player from any other address, and players hear only their host. Everything
@@ -163,7 +165,8 @@ When the panel is taller than the window, its tab scrolls (mouse wheel).
 **Chat**: press **T** (or *Chat* on the panel or the race board) for the Say bar: type
 a line and press Return (or *Send*), or click a quick shout (*Go go go!*, *Nice
 horse!*, *Rematch?*, *Ha ha!*, *Good race!*). Lines show at the bottom of the screen
-for a while, and over the speaker's truck on the map.
+for a while, and over the speaker's truck on the map. A line is sent again until every
+player has it, so a dropped packet does not lose it (loan calls work the same way).
 
 **Notices** pop up at the top of the screen for a few seconds: players joining and
 leaving, a race starting, who won, and anything that went wrong.
@@ -316,10 +319,13 @@ and UBSan; no game or SDL needed, and CI runs them on every push.
   the same place on every map as far as we know, but this is not yet checked.
 - When racing one of the game's horses, the *Win?* bet the mod makes on that lane
   is paid or lost in your game as usual.
-- Each racer sends about 1 to 1.3 KB per pose, 30 times a second, and the host
-  passes every pose on to every other player. The session state goes out ten times a
-  second, about 580 bytes for two players and 230 more for each other player: over 4
-  players it is bigger than one packet, which some networks drop.
+- Each racing horse sends a pose of about 550 bytes (a plain horse) to 800 (a big
+  spotted one), 30 times a second, and the host passes every pose on to every other
+  player: about 17 to 25 KB a second for each horse, to each player.
+- The session state goes out ten times a second. Each player's details travel as the
+  changes since a copy both sides keep (sent whole when it changes a lot, every few
+  seconds and when someone joins): about 370 bytes for three players, under 500 for
+  eight racing.
 - At most 8 players and 8 horses per race (a racer can race up to 4, at the old
   track). The game's cloth font has the numbers 1 to 5; lanes 6 to 8 get theirs in
   the game's UI font.

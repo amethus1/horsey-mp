@@ -156,6 +156,10 @@ void cfg_save(void);
 bool start_host(int port);
 bool start_join(const char *addr);
 void leave_session(const char *why);
+void session_tick(void); // once a frame in a session
+// A message that must arrive (proto.h, SureHdr): to one player, or to = 0 everyone.
+void send_sure(uint32_t to, int type, const void *body, size_t len);
+void sure_tick(void); // once a frame: send again what has not been answered
 
 // ---------------------------------------------------------------- mp.c
 // this player, the host's race, travel, the line-up and race entries

@@ -335,11 +335,10 @@ void loan_give_back(Loan *l) {
 void loan_call_back(Loan *l) {
   const Info *o = player_named(l->other);
   if (o) {
-    uint8_t b[9];
-    memcpy(b, &o->id, 4);
-    memcpy(b + 4, &l->trade, 4);
-    b[8] = l->idx;
-    send_to(o->id, PK_LOAN, b, sizeof b);
+    uint8_t b[5]; // the trade and which of its animals (sent until they have it)
+    memcpy(b, &l->trade, 4);
+    b[4] = l->idx;
+    send_sure(o->id, PK_LOAN, b, sizeof b);
     trade_say("Asked %s to give %s back", l->other, l->name);
     return;
   }
@@ -355,11 +354,11 @@ void loan_call_back(Loan *l) {
 }
 
 void on_loan_call(const Hdr *h, const uint8_t *body, int len) {
-  if (len != 9) return;
+  if (len != 5) return;
   uint32_t trade;
-  memcpy(&trade, body + 4, 4);
+  memcpy(&trade, body, 4);
   const Info *o = player(h->from);
-  Loan *l = o ? loan_find(false, o->name, trade, body[8]) : NULL;
+  Loan *l = o ? loan_find(false, o->name, trade, body[4]) : NULL;
   if (!l || l->sending) return;
   trade_say("%s asks for %s back", o->name, l->name);
   loan_give_back(l);

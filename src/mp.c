@@ -734,11 +734,13 @@ void mp_frame(SDL_Renderer *r, int out_w, int out_h, int win_w, int win_h) {
   if (win_h > 0) g_win_h = win_h;
   if (g_mode != MODE_OFF) {
     net_tick();
+    session_tick();
     if (net_relay_state() == NET_RELAY_FAILED) {
       int e = net_relay_error();
       leave_session(e == NET_RELAY_NO_ROOM ? "no game with that code (check it with the host)"
                     : e == NET_RELAY_FULL  ? "that game is full"
                     : e == NET_RELAY_BUSY  ? "the relay is full, try later"
+                    : e == NET_RELAY_NO_NAME ? "cannot find the relay (check relay= in mp.cfg)"
                                            : "the relay does not answer");
       g_off_panel = true;
     }
@@ -804,6 +806,7 @@ void mp_frame(SDL_Renderer *r, int out_w, int out_h, int win_w, int win_h) {
   cargo_tick();
   trade_update();
   parcels_tick();
+  sure_tick();
   panel_frame(r, view);
 }
 

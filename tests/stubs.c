@@ -109,10 +109,11 @@ void t_net_push(const void *data, int len) {
 
 bool net_open(const char *bind_host, int port) { return true; }
 int net_port(void) { return 47800; }
-bool net_resolve(const char *host_port, NetAddr *out) {
+bool net_lookup_start(const char *host_port) { return true; }
+int net_lookup_poll(NetAddr *out) {
   out->ip = t_net_from_ip;
   out->port = t_net_from_port;
-  return true;
+  return NET_LOOKUP_OK;
 }
 void net_addr_str(const NetAddr *a, char *out, size_t n) { snprintf(out, n, "test"); }
 void net_send(const NetAddr *to, const void *data, size_t len) { t_net_sent++; }

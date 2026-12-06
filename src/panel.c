@@ -598,7 +598,8 @@ static void field_text(const char *t) {
 
 // ---------------------------------------------------------------- chat
 
-// One line at a time (PK_CHAT, 96 bytes of text), passed on by the host. The last
+// One line at a time (PK_CHAT, 96 bytes of text, sent until everyone has it), passed
+// on by the host. The last
 // lines show at the bottom of the screen for a while, and over the sender's truck
 // on the map. T (or Chat on the panel) opens the Say bar, with quick shouts.
 #define CHAT_LINES 6
@@ -633,7 +634,7 @@ void chat_send(const char *text) {
   last = now_ms();
   char body[CHAT_LEN] = {0};
   snprintf(body, sizeof body, "%s", text);
-  send_all(PK_CHAT, body, sizeof body);
+  send_sure(0, PK_CHAT, body, sizeof body);
   chat_add(g_me.id, g_me.name, body);
 }
 
