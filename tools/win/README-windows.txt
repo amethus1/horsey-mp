@@ -16,6 +16,14 @@ SDL3.dll in this folder (keep SDL3.dll and libiconv-2.dll next to hmp.dll). The 
 plays on its own copy of your save, in run\play\save (a copy of the game's
 save\save1.dat made on the first start), so your real ranch is never written to.
 
+Updates
+-------
+Each time you start it, "Play Horsey MP.bat" first checks GitHub for a newer Windows
+build (the windows-latest release of amethus1/horsey-mp, made on every change) and
+brings this folder up to it before the game starts. Your run folder (your ranch in
+the mod, settings, logs) is kept. With no internet it simply starts the version you
+have. To skip the check, set HMP_NO_UPDATE=1 first.
+
 If the game is not found, point the launcher at it, in a Command Prompt here:
     set HORSEY_GAME_EXE=D:\SteamLibrary\steamapps\common\Horsey Game
     "Play Horsey MP.bat"

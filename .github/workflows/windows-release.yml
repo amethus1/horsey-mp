@@ -1,0 +1,67 @@
+name: windows-release
+
+# On every push to main: builds the Windows mod on Windows (MSYS2, with SDL3.dll from
+# MSYS2's SDL3 package, as the package needs) and posts it as the "windows-latest"
+# release. Players' copies update from it at each start (tools/win/update.ps1).
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: windows-release
+  cancel-in-progress: true
+
+jobs:
+  release:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: >-
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-sdl3
+            zip
+
+      - name: Build the Windows package
+        shell: msys2 {0}
+        env:
+          HMP_VERSION: ${{ github.sha }}
+        run: ./build-windows.sh
+
+      - name: Unit tests
+        shell: msys2 {0}
+        run: |
+          mkdir -p build/tests
+          gcc -std=gnu11 -O1 -Wall -Wno-unused-parameter -Isrc -o build/tests/hmp_tests.exe \
+            tests/*.c src/race.c src/font.c src/cargo.c src/view.c src/scan.c src/plat.c \
+            src/proto.c src/session.c src/records.c src/panel.c src/genes.c -lm -lws2_32
+          ./build/tests/hmp_tests.exe
+
+      - name: Check the package
+        shell: pwsh
+        run: |
+          foreach ($f in 'hmp.dll', 'hmp_launch.exe', 'SDL3.dll', 'libiconv-2.dll', 'update.ps1', 'version.txt', 'Play Horsey MP.bat') {
+            if (-not (Test-Path "build/windows/HorseyMP/$f")) { throw "missing $f" }
+          }
+          Get-Content build/windows/HorseyMP/version.txt
+
+      - name: Post it as the windows-latest release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $short = $env:GITHUB_SHA.Substring(0, 7)
+          try { gh release delete windows-latest --yes --cleanup-tag 2>$null } catch {} # none yet: fine
+          gh release create windows-latest build/windows/HorseyMP-windows.zip `
+            --target $env:GITHUB_SHA --latest=false `
+            --title "Horsey MP for Windows ($short)" `
+            --notes "The newest Windows build, from $env:GITHUB_SHA. Unzip it, then double-click Play Horsey MP.bat: it updates itself from here at each start."

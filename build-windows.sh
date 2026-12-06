@@ -11,7 +11,7 @@
 # What it makes (copy the HorseyMP folder anywhere on the Windows PC):
 #   hmp.dll              the mod, loaded into the game by the launcher
 #   hmp_launch.exe       starts the game from your Steam install with the mod
-#   Play Horsey MP.bat   double-click to play
+#   Play Horsey MP.bat   double-click to play (updates first: update.ps1, version.txt)
 #   relay.exe            the relay server (tools/relay/relay.c), for Windows hosts
 #   SDL3.dll             SDL 3.4.4 or newer: the game's SDL is handed over to it
 set -euo pipefail
@@ -38,6 +38,9 @@ CFLAGS=(-std=gnu11 -O2 -g -Wall -Wextra -Wno-unused-parameter -D__USE_MINGW_ANSI
 # Windows line endings, whatever the checkout has
 sed 's/\r*$/\r/' "$HERE/tools/win/Play Horsey MP.bat" > "$PKG/Play Horsey MP.bat"
 sed 's/\r*$/\r/' "$HERE/tools/win/README-windows.txt" > "$PKG/README.txt"
+sed 's/\r*$/\r/' "$HERE/tools/win/update.ps1" > "$PKG/update.ps1"
+# The commit it was built from (HMP_VERSION, else git): update.ps1 compares it with the newest release
+echo "${HMP_VERSION:-$(git -C "$HERE" rev-parse HEAD 2>/dev/null || echo unknown)}" > "$PKG/version.txt"
 # SDL3.dll (3.4.4 or newer) and what it needs: the Steam build of the game has SDL
 # built in, and the mod hands the game over to this one (see src/hook.c). From
 # SDL3_DLL, else the MinGW install (MSYS2: pacman -S mingw-w64-x86_64-sdl3).
@@ -56,7 +59,7 @@ mkdir -p "$PKG/relay"
 
 rm -f "$OUT/HorseyMP-windows.zip"
 if command -v zip >/dev/null; then
-  (cd "$OUT" && zip -qr HorseyMP-windows.zip HorseyMP)
+  (cd "$OUT" && zip -qr HorseyMP-windows.zip HorseyMP -x "HorseyMP/run/*")
   echo "Built $PKG and $OUT/HorseyMP-windows.zip"
 else
   echo "Built $PKG (no zip tool to pack it)"
