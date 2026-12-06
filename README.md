@@ -401,6 +401,35 @@ days left*).
   the game and the mod at once.
 - **Options: Bookie's tips: skip them**: once you pick a bet at the race track, the
   mod clicks through what the bookie has to say, so *Race!* shows at once.
+- **The world map (M)**: the whole island on one screen, drawn from the game's own
+  tiles (sea, sand, grass, roads, trees), with every place, your truck and the other
+  players' trucks. Click a place to go straight in (from the map; leaving it puts your
+  truck at its door), right-click to pin a waypoint (right-click it again to drop it):
+  an arrow at the edge of the map view then points to it, with the distance in tiles,
+  until you get there. The wheel zooms the world map; M or Esc closes it.
+- **A wider map view**: the wheel over the map (or *Options: Map view*) shows up to
+  twice as much of the world around the truck (normal, 1.5x, 2x). Clicking to drive
+  works as before.
+- **Wild animals**: hold the mouse over a wild animal on the map for its card (the same
+  card as your own horses', B included, so you can see what a foal with a wild horse
+  might get). *Options: Wild radar* (on by default) rings the rare ones on the map with
+  a word for what makes them rare (a moose, a giraffe, an alligator, or a horse with
+  an unusual gene: *Long legs*, *Two legs*, *Spastic*, real speed), shows an arrow for
+  the nearest three within 40 tiles, and marks them gold on the world map. The common
+  wild-horse genes (strong, weak or short legs, small) do not count.
+- **Horse codes**: *Records > Mine > Share a horse*, then *Copy* by a horse: its code
+  (`HORSE1:...`, about 420 characters) goes to the clipboard and into a `.horse` file in
+  `build/run/NAME/horses/`. *Paste a code* adds a horse from a code someone sent you to
+  your trailer; *Files* lists the `.horse` files in that folder to add. Every code is
+  checked against what the game's loader handles safely before the game sees it.
+  *Options: Horse codes: off* hides all of it.
+- **Ranches**: *Options: Ranch* keeps more than one save. *Main* is the copy's own save;
+  *New* makes another ranch (a copy of this one, or empty: the game then starts a new
+  ranch), and *Play next* picks the one the next start plays (*Quit game* is there too).
+  Each ranch keeps its last five backups; *Go back* by a backup restores it at the next
+  start, after backing up the save it replaces (*Undo* changes your mind).
+- **Panel size** (*Options*): *Auto* (by the window's height), or 1x, 2x, 3x for the
+  mod's panel, cards and boxes.
 
 The same actions as commands (`tools/cmd.sh` or `HMP_SCRIPT`): `mp host [PORT]`,
 `mp join HOST:PORT`, `mp name NAME`, `mp race` (my own horse), `mp race LANE` (the
@@ -412,7 +441,9 @@ results), `mp autostart 0|1`, `mp mute 0|1`, `mp chime N` (play chime N), `mp sk
 `mp rejoin`, `mp roster` (log every animal and where it is), `mp nearby` (log the games
 nearby) and `mp nearby N` (join the Nth), `mp cards 0|1`, `mp hover X Y` (tests: put the mod's
 mouse there, as cards need: injected moves do not reach the mod) and `mp parent` (as B), `mp leave`, `mp relay HOST:PORT|none`,
-`mp say TEXT`, `mp chat` (open the Say bar), `mp type TEXT|enter|escape|backspace|paste|selectall` (into the focused text box), `mp esc` (the Escape key), `mp move X Y`, `mp wheel DY`, `mp tab race|records|options [horses|bettors|loans|trades|mine]`, `mp panel 0|1`, `mp lineup 0|1`, `mp view 0|1` (the race view on or off), `mp pick N` (inspect
+`mp say TEXT`, `mp chat` (open the Say bar), `mp key C` (a letter key, M say, as the mod sees it),
+`mp tap X Y [right]` (a click, as the mod sees it), `mp wild` (log the wild animals on screen),
+`mp packs` (check that every animal's save would make a horse code), `mp type TEXT|enter|escape|backspace|paste|selectall` (into the focused text box), `mp esc` (the Escape key), `mp move X Y`, `mp wheel DY`, `mp tab race|records|options [horses|bettors|loans|trades|mine]`, `mp panel 0|1`, `mp lineup 0|1`, `mp view 0|1` (the race view on or off), `mp pick N` (inspect
 horse N on screen, 0 none), `mp options 0|1`. Trading: `mp trade NAME` (ask),
 `mp trade none`, `mp yes`, `mp no`, `mp offer CASH LASSOS`, `mp item I N` (offer N of
 tool I: 0 lasso, 1 shovel, 2 gun shots, 3 fence, 4 balloon), `mp give N` (offer, or not,
@@ -540,6 +571,25 @@ truck is driven with injected keys.
   `SDL_RenderGeometryRaw`: map tiles are 32 px (a 256×512 atlas), and objects, UI
   and the custom cursor come from a 512×512 sheet.
 - Map tiles and buildings are only drawn while on screen.
+- **The map's memory** (`src/worldmap.c` checks the instructions that use each of these
+  first): the game object's +0x268 points to the tile grid (+0x270 width 400, +0x274
+  height 225, in 32 px tiles), 0x28 bytes a tile with its kind at +0 and its sprite at +8.
+  Its +0xa8 is a list of the things on the map: +8 their kind (0 a wild animal, 1 the
+  truck, 2 a building, whose +0xc is the place's index), +0x28 their x, y. A wild
+  animal's +0x80 points to its Animal, the same kind of object as a trailer's, genes
+  and all (about 330 of them roam the island: mostly horses, then giraffes, alligators
+  and moose).
+- **The map's zoom** is a float at the game object's +0x104: each update sets it from a
+  table by view (1 on the ground, 0.5 from the balloon), and the map's drawing
+  (Crispr+0x44d24) works out the camera from it (truck − (160, 90) / zoom), as do clicks.
+  Writing it as the map is drawn (when it clears the screen) gives a wider view.
+  The update must find its own zoom back (the balloon goes up or down only when the zoom
+  is exactly the table's), and it reads the mouse as mouse / zoom + the camera of the last
+  drawing (+0xfc). The mouse comes from the events as window px (`Crispr+0x11fbf4` x,
+  `+0x11fc14` y, ints), which each frame (+0x14c68) become the game's 320 × 180 units at
+  `+0x11fc34` / `+0x11fc54`: px × (2 × border + 320) / window width − border (the border
+  at `+0x11f2fc` / `+0x11f300`, the window's size at `+0x11805c` / `+0x118060`). So the
+  wider view scales the window px after the events and puts them back for the drawing.
 - The player drives a truck with a horse trailer. The arrow keys and WASD steer it at
   1 world pixel per frame, and the camera stays centred on it.
 - **Truck position:** `Crispr+0x1202e8` holds a pointer to the main game object. At

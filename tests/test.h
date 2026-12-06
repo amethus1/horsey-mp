@@ -51,3 +51,5 @@ void test_race(void);
 void test_map(void);
 void test_mp(void);
 void test_genes(void);
+void test_codes(void);
+void test_worldmap(void);

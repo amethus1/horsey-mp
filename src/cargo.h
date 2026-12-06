@@ -43,6 +43,14 @@ bool cargo_item_forget(int i);             // tests: the tool leaves the truck e
 // Packs the animal into buf (its name, its record and the game's own save of it).
 // Returns the length, or -1 (not in my trailer, buf too small, unknown build).
 int cargo_pack(uint32_t key, uint8_t *buf, int cap);
+// The game's save of one of my animals, in the trailer or in a place (key as in
+// cargo_roster), and its name: for a horse code (horsecode.h). Returns its length, 0
+// if it could not be packed.
+int cargo_save_of(uint32_t key, char name[16], uint8_t *game, int cap);
+// Builds an animal from a horse code's save in my trailer, after horse_check, with a
+// record of its own (no results, no parents). Its name, on success, goes to out_name;
+// why says what went wrong.
+bool cargo_import(const char *name, const uint8_t *game, int len, char out_name[16], char *why, size_t why_n);
 // Takes the animal out of my trailer (the game's object is kept, unused).
 bool cargo_remove(uint32_t key);
 // Builds a packed animal in my trailer. Its name, on success, goes to name.

@@ -181,3 +181,6 @@ int net_find_recv(void *buf, size_t cap, NetAddr *from) {
   return n;
 }
 void net_find_close(void) { t_find_open = 0; }
+
+int t_quit_calls;
+void hmp_quit_game(void) { t_quit_calls++; }

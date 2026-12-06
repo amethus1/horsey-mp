@@ -24,6 +24,7 @@
 #include "game.h"
 #include "genes.h"
 #include "hmp.h"
+#include "horsecode.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -100,6 +101,7 @@ uintptr_t hmp_game_base(void); // hook.c
 #define AN_FLAGS 0x1f4 // bytes: +1 hungry, +2 tired
 #define AN_GENES 0x2a0 // two copies of 240 genes, the second at +0xf0 (the load at +16394
                        // unpacks them there: +160bc)
+#define G_VERSION 0x1202e0 // the save format being read (i32): the loader reads by it
 #endif
 #define PACK_MAGIC 0x31414d48u // "HMA1"
 
@@ -124,6 +126,7 @@ static const struct {
     {0x39b1c, 0xd0000739}, // adrp/add of the trailer
     {0x39b20, 0x910b2339},
     {0x2c6f8, 0x17ffff74},
+    {0x164b8, 0x910b8108}, // the animal load: add x8, x8, #0x2e0 (the save format, G_VERSION)
     {0x3ecc0, 0xa9452009}, // tool bar rebuild: ldp x9, x8, [x0, #0x50]
     {0x43fb8, 0x97ffeb42}, // ... one of the game's own calls to it
     {0x5ca58, 0x90000628}, // adrp/add/ldr of the game object (Crispr+1202e8)
@@ -446,10 +449,8 @@ static void stream_set(uint64_t *st, uint8_t *buf, size_t len) {
   st[S_END] = st[S_CAP] = (uint64_t)buf + len;
 }
 
-int cargo_pack(uint32_t key, uint8_t *buf, int cap) {
-  if (!calls_ok() || cap < (int)sizeof(PackHdr)) return -1;
-  uint64_t a = find_animal(key);
-  if (!a) return -1;
+static int pack_object(uint64_t a, uint8_t *buf, int cap) {
+  if (!calls_ok() || cap < (int)sizeof(PackHdr) || !a) return -1;
   PackHdr h;
   memset(&h, 0, sizeof h);
   h.magic = PACK_MAGIC;
@@ -481,6 +482,67 @@ int cargo_pack(uint32_t key, uint8_t *buf, int cap) {
   memcpy(buf + sizeof h, s, len);
   game_free(s, SCRATCH);
   return total;
+}
+
+int cargo_pack(uint32_t key, uint8_t *buf, int cap) { return pack_object(find_animal(key), buf, cap); }
+
+static uint64_t find_anywhere(uint32_t key);
+
+int cargo_save_of(uint32_t key, char name[16], uint8_t *game, int cap) {
+  static uint8_t b[sizeof(PackHdr) + HORSE_GAME_MAX];
+  int n = pack_object(find_anywhere(key), b, (int)sizeof b);
+  PackHdr h;
+  if (n <= (int)sizeof h) return 0;
+  memcpy(&h, b, sizeof h);
+  if (h.len > cap) return 0;
+  memcpy(game, b + sizeof h, h.len);
+  snprintf(name, 16, "%.15s", h.name);
+  return h.len;
+}
+
+// The save format the loader reads now (horsecode.h): version 8 and later.
+static bool format_ok(void) {
+#if defined(G_VERSION)
+  int32_t v = rd32(at(G_VERSION), -1);
+  if (v < 8 || v > 100) hmp_log("cargo: save format %d, not the one horse codes are read for", v);
+  return v >= 8 && v <= 100;
+#else
+  return true;
+#endif
+}
+
+bool cargo_import(const char *name, const uint8_t *game, int len, char out_name[16], char *why, size_t why_n) {
+  if (out_name) out_name[0] = 0;
+  if (!horse_check(game, len, why, why_n)) return false;
+  if (!calls_ok() || !format_ok() || !rd64(at(G_TRAILER))) {
+    snprintf(why, why_n, "this game build cannot take animals");
+    return false;
+  }
+  static uint8_t b[sizeof(PackHdr) + HORSE_GAME_MAX];
+  PackHdr h;
+  memset(&h, 0, sizeof h);
+  h.magic = PACK_MAGIC;
+  snprintf(h.name, sizeof h.name, "%.15s", name && *name ? name : "Horse");
+  int32_t none = -1; // a record as the game makes one (no results, no parents)
+  memcpy(h.rec + 0x24, &none, 4);
+  h.len = (uint16_t)len;
+  memcpy(b, &h, sizeof h);
+  memcpy(b + sizeof h, game, (size_t)len);
+  if (!cargo_unpack(b, (int)sizeof h + len, out_name)) {
+    snprintf(why, why_n, "the game did not take it");
+    return false;
+  }
+  // the genes make the kind: a person or a car does not ride in a trailer
+  uint64_t a[4096];
+  int n = trailer_animals(a, 4096, NULL);
+  char kind[7] = {0};
+  if (n > 0 && a[n - 1]) scan_read(a[n - 1] + AN_KIND, kind, 6);
+  if (n > 0 && a[n - 1] && (!strcmp(kind, "SmartH") || !strcmp(kind, "Car"))) {
+    cargo_remove(key_of(a[n - 1]));
+    snprintf(why, why_n, "that is not an animal (%s)", !strcmp(kind, "Car") ? "a car" : "a person");
+    return false;
+  }
+  return true;
 }
 
 bool cargo_remove(uint32_t key) {
@@ -714,6 +776,20 @@ int cargo_roster(RosterAnimal *out, int max) {
   return n;
 }
 
+static uint64_t find_anywhere(uint32_t key) {
+  uint64_t a = find_animal(key);
+  for (int place = 0; !a && place < LOCS_MAX; place++) {
+    uint64_t loc = scene_ok() ? scene_loc(place) : 0;
+    uint64_t b = loc ? rd64(loc + LOC_ANIMALS) : 0, e = loc ? rd64(loc + LOC_ANIMALS + 8) : 0;
+    if (!b || e < b || (e - b) % 8 || (e - b) / 8 > 256) continue;
+    for (uint64_t p = b; p < e && !a; p += 8) {
+      uint64_t x = rd64(p);
+      if (x && key_of(x) == key) a = x;
+    }
+  }
+  return a;
+}
+
 bool game_enter_scene(int id) {
   if (game_scene() != -1 || !scene_loc(id)) return false; // from the map, to a place it has
   uint64_t g = rd64(at(GAME_G));
@@ -722,6 +798,7 @@ bool game_enter_scene(int id) {
   return true;
 }
 #else
+static uint64_t find_anywhere(uint32_t key) { return find_animal(key); }
 int game_scene(void) { return GAME_SCENE_UNKNOWN; }
 bool game_scene_name(int id, char *out, size_t n) {
   (void)id;

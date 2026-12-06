@@ -205,6 +205,7 @@ extern bool g_end_request;
 extern bool g_next_request; // host: the results are over (Next race)
 extern bool g_skip_tips;
 extern bool g_horse_cards; // a card on hovering a horse (panel.c)
+extern bool g_horse_codes; // share and add horses by code (panel.c)
 bool parent_key(void);      // B over a horse: it is the first parent (again: not)
 extern bool g_auto_start;   // host: start races by themselves once everyone is ready
 extern int g_repeat_stake;  // my last stake, and on what, for Repeat

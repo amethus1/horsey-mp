@@ -14,6 +14,7 @@
 // hook.c
 HMP_PRINTF(1, 2) void hmp_log(const char *fmt, ...);
 const char *hmp_home(void);
+void hmp_quit_game(void); // as closing the window (hook.c)
 uint64_t hmp_frame(void);
 
 // scan.c: memory scanner and watches, driven by "scan ..." / "watch ..." / "peek ..." commands

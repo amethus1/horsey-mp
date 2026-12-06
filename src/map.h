@@ -33,5 +33,13 @@ void map_player(uint32_t id, const char *name, const char *doing, Rgba col);
 // mouse gets a "click to trade" line.
 uint32_t map_truck_at(float px, float py);
 void map_mouse(float px, float py);
+// The other players' trucks shown now (world px), for the world map. Returns how many.
+typedef struct {
+  char name[24];
+  Rgba col;
+  float x, y;
+  bool on_map; // false: parked in a place (where they were last seen on the map)
+} MapOther;
+int map_others(MapOther *out, int max);
 // The panel is open this frame, out to right_px (output px): labels at the edge keep clear.
 void map_panel_at(float right_px);

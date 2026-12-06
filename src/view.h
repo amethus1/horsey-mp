@@ -39,6 +39,10 @@ void view_lane_band(int lane, int lanes, float *top, float *bottom);
 void ui_begin(SDL_Renderer *r, int out_w, int out_h, bool clicked, float click_x, float click_y);
 void ui_end(void);
 float ui_scale(void);
+// The UI's size: 0 by the window's height (1x below 700 px, 2x, 3x from 1400), or 1..3
+// output px per UI unit (smaller when the window is too low for it).
+void ui_set_size(int k);
+int ui_size(void);
 float ui_width(void);
 float ui_height(void);
 // Dry run: nothing is drawn and no click is taken, but text widths and the layout come

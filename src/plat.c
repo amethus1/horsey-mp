@@ -156,6 +156,75 @@ bool plat_write_mem(uint64_t addr, const void *in, size_t n) {
 }
 #endif
 
+static bool ends_with(const char *s, const char *ext) {
+  size_t a = strlen(s), b = strlen(ext);
+  return a > b && !strcasecmp(s + a - b, ext);
+}
+
+static int name_cmp(const void *a, const void *b) { return strcasecmp((const char *)a, (const char *)b); }
+
+#ifdef _WIN32
+int plat_list_dir(const char *dir, const char *ext, char names[][64], int max) {
+  char pat[1100];
+  snprintf(pat, sizeof pat, "%s\\*", dir);
+  WIN32_FIND_DATAA fd;
+  HANDLE h = FindFirstFileA(pat, &fd);
+  int n = 0;
+  if (h == INVALID_HANDLE_VALUE) return 0;
+  do {
+    if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+    if (strlen(fd.cFileName) >= 64 || (*ext && !ends_with(fd.cFileName, ext))) continue;
+    snprintf(names[n++], 64, "%s", fd.cFileName);
+  } while (n < max && FindNextFileA(h, &fd));
+  FindClose(h);
+  qsort(names, (size_t)n, 64, name_cmp);
+  return n;
+}
+bool plat_is_dir(const char *path) {
+  DWORD a = GetFileAttributesA(path);
+  return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
+}
+bool plat_copy_file(const char *from, const char *to) { return CopyFileA(from, to, FALSE) != 0; }
+#else
+#include <dirent.h>
+int plat_list_dir(const char *dir, const char *ext, char names[][64], int max) {
+  DIR *d = opendir(dir);
+  int n = 0;
+  if (!d) return 0;
+  for (struct dirent *e; n < max && (e = readdir(d));) {
+    if (e->d_name[0] == '.' || strlen(e->d_name) >= 64 || (*ext && !ends_with(e->d_name, ext))) continue;
+    char p[1200];
+    struct stat st;
+    snprintf(p, sizeof p, "%s/%s", dir, e->d_name);
+    if (stat(p, &st) || !S_ISREG(st.st_mode)) continue;
+    snprintf(names[n++], 64, "%s", e->d_name);
+  }
+  closedir(d);
+  qsort(names, (size_t)n, 64, name_cmp);
+  return n;
+}
+bool plat_is_dir(const char *path) {
+  struct stat st;
+  return !stat(path, &st) && S_ISDIR(st.st_mode);
+}
+bool plat_copy_file(const char *from, const char *to) {
+  FILE *a = fopen(from, "rb");
+  if (!a) return false;
+  char tmp[1200];
+  snprintf(tmp, sizeof tmp, "%s.part", to);
+  FILE *b = fopen(tmp, "wb");
+  bool ok = b != NULL;
+  char buf[1 << 15];
+  for (size_t k; ok && (k = fread(buf, 1, sizeof buf, a)) > 0;) ok = fwrite(buf, 1, k, b) == k;
+  ok = ok && !ferror(a);
+  fclose(a);
+  if (b && fclose(b)) ok = false;
+  if (ok) ok = rename(tmp, to) == 0;
+  if (!ok) unlink(tmp);
+  return ok;
+}
+#endif
+
 char *plat_strsep(char **s, const char *delim) {
   char *start = *s;
   if (!start) return NULL;

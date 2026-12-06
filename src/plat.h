@@ -19,6 +19,11 @@ void plat_mkdir(const char *path);        // one level; fine if it is there alre
 void plat_unlink(const char *path);
 bool plat_replace(const char *from, const char *to); // rename, over an existing file too
 char *plat_strsep(char **s, const char *delim);
+// The names of the files (not folders) in dir ending in ext (".horse"; "" any), at
+// most max, sorted. Returns how many.
+int plat_list_dir(const char *dir, const char *ext, char names[][64], int max);
+bool plat_is_dir(const char *path);
+bool plat_copy_file(const char *from, const char *to); // over an existing file too
 
 // Memory of this process, read and written without crashing on a bad address.
 bool plat_read_mem(uint64_t addr, void *out, size_t n);

@@ -32,9 +32,11 @@
 #include "mp.h"
 #include "map.h"
 #include "plat.h"
+#include "profile.h"
 #include "race.h"
 #include "sdl_min.h"
 #include "sound.h"
+#include "worldmap.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -247,6 +249,13 @@ static void push_event(Uint64 due, const SDL_Event *e) {
   g_pend[g_pend_n].due = due;
   g_pend[g_pend_n].ev = *e;
   g_pend_n++;
+}
+
+void hmp_quit_game(void) {
+  SDL_Event e;
+  memset(&e, 0, sizeof e);
+  e.type = SDL_EVENT_QUIT; // as closing the window: the game saves and ends
+  push_event(g_frame, &e);
 }
 
 static bool pop_due_event(SDL_Event *out) {
@@ -694,6 +703,7 @@ static bool hmp_RenderPresent(SDL_Renderer *r) {
     if (target) SDL_SetRenderTarget(r, NULL);
     race_end_frame(g_out_w > 0 ? (float)g_out_w / 320.0f : 0);
     mp_frame(r, g_out_w, g_out_h, g_win_w, g_win_h);
+    wm_frame_end(); // the game's own map zoom back, for its update
     if (g_shot_request[0] && !g_shot_with_overlay) {
       take_shot(r, g_shot_request);
       g_shot_request[0] = 0;
@@ -1011,6 +1021,7 @@ static bool hmp_RenderClear(SDL_Renderer *r) {
     SDL_GetRenderDrawColor(r, &cr, &cg, &cb, &ca);
     fprintf(g_dump, "C %u,%u,%u,%u\n", cr, cg, cb, ca);
   }
+  wm_on_clear(); // the map is about to be drawn: the wider view
   return SDL_RenderClear(r);
 }
 DYLD_INTERPOSE(hmp_RenderClear, SDL_RenderClear)
@@ -1156,7 +1167,10 @@ static bool hmp_PollEvent(SDL_Event *e) {
   }
   for (;;) {
     bool got = SDL_PollEvent(e);
-    if (!got) return false;
+    if (!got) {
+      wm_events_done(); // the game's update is next
+      return false;
+    }
     track_input(e);
     if (g_input_log) log_input(e, "input");
     if (!mp_event(e)) return true; // the mod's panel and race screen keep their input
@@ -1190,6 +1204,8 @@ __attribute__((constructor)) static void hmp_load(void) {
 
   const char *profile = getenv("HMP_PROFILE");
   if (profile) snprintf(g_profile, sizeof g_profile, "%s", profile);
+  char prof_report[600];
+  profile_pick(g_profile, sizeof g_profile, prof_report, sizeof prof_report); // the ranch to play (profile.h)
   const char *ov = getenv("HMP_OVERLAY");
   if (ov) g_overlay = atoi(ov) != 0;
   const char *il = getenv("HMP_INPUT_LOG");
@@ -1198,6 +1214,7 @@ __attribute__((constructor)) static void hmp_load(void) {
   hmp_log("Horsey MP hook loaded into pid %d", plat_getpid());
   hmp_log("home %s", g_home);
   hmp_log("save folder %s", g_profile[0] ? g_profile : "(game default)");
+  if (prof_report[0]) hmp_log("ranch:%s", prof_report);
   const char *script = getenv("HMP_SCRIPT");
   if (script && *script) {
     script_add_text(script);
@@ -1579,7 +1596,19 @@ static int patch_file_imports(HMODULE mod) {
   return changed;
 }
 
+static char g_ranch_report[600];
+
 static void install_save_redirect(void) {
+  // the ranch to play (profile.h), before anything asks for the folder: HMP_PROFILE is
+  // pointed at it, so the redirect below and hmp_load see the same folder
+  const char *env = getenv("HMP_PROFILE");
+  if (env && *env) {
+    char dir[1024], put[1100];
+    snprintf(dir, sizeof dir, "%s", env);
+    profile_pick(dir, sizeof dir, g_ranch_report, sizeof g_ranch_report);
+    snprintf(put, sizeof put, "HMP_PROFILE=%s", dir);
+    _putenv(put);
+  }
   if (!GetEnvironmentVariableW(L"HMP_PROFILE", g_profile_w, 1024) || !g_profile_w[0]) {
     snprintf(g_file_report, sizeof g_file_report, "save folder: HMP_PROFILE unset, not redirected");
     return;
@@ -1607,6 +1636,7 @@ static void hmp_ensure_loaded(void) {
   hmp_load();
   if (g_hook_report[0]) hmp_log("%s", g_hook_report);
   if (g_file_report[0]) hmp_log("%s", g_file_report);
+  if (g_ranch_report[0]) hmp_log("ranch (at the start):%s", g_ranch_report);
 }
 
 BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved) {

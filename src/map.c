@@ -13,6 +13,7 @@
 #include "font.h"
 #include "game.h"
 #include "hmp.h"
+#include "worldmap.h"
 
 #include <math.h>
 #include <stdio.h>
@@ -142,7 +143,7 @@ static void new_frame(SDL_Renderer *r) {
   g_in_truck = g_drawn = false;
   int w = 0, h = 0;
   SDL_GetCurrentRenderOutputSize(r, &w, &h);
-  g_scale = w > 0 ? (float)w / VIEW_W : 0;
+  g_scale = w > 0 ? (float)w / VIEW_W * wm_zoom_now() : 0; // wider: the balloon's view, or the mod's
   g_cam_ok = g_scale > 0 && read_f2(PATH_CAMERA, &g_cam_x, &g_cam_y);
   g_pos_ok = read_f2(PATH_TRUCK_XY, &g_pos_x, &g_pos_y);
 }
@@ -438,6 +439,22 @@ void map_on_geometry(SDL_Renderer *r, SDL_Texture *t, const float *xy, int xy_st
 }
 
 void map_set_enabled(bool on) { g_enabled = on; }
+
+int map_others(MapOther *out, int max) {
+  int n = 0;
+  for (int i = 0; i < MAX_REMOTE && n < max; i++) {
+    const Remote *p = &g_rem[i];
+    Look L;
+    bool moving;
+    if (!p->used || !p->shown || !sample(p, &L, &moving) || !(L.x > 0) || !(L.y > 0)) continue;
+    snprintf(out[n].name, sizeof out[n].name, "%s", p->name);
+    out[n].col = p->col;
+    out[n].x = L.x, out[n].y = L.y;
+    out[n].on_map = L.on_map;
+    n++;
+  }
+  return n;
+}
 
 uint32_t map_truck_at(float px, float py) {
   if (!g_on_now || !g_enabled) return 0;

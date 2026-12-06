@@ -257,12 +257,15 @@ static bool g_clip_on;           // ui_clip: clicks and hovers only inside
 static float g_cx0, g_cy0, g_cx1, g_cy1;
 static bool g_clip_had;          // the game's own clip, put back by ui_unclip
 static SDL_Rect g_clip_old;
-static char g_tip[200];
+static char g_tip[400];
 
 // The game's colours (its menus, build 27098912).
 #define GAME_BLUE ((Rgba){48, 162, 219, 255})
 #define GAME_GREEN ((Rgba){54, 200, 69, 255})
 
+static int g_ui_pref; // 0 by the window's size, else 1..3
+void ui_set_size(int k) { g_ui_pref = k >= 0 && k <= 3 ? k : 0; }
+int ui_size(void) { return g_ui_pref; }
 float ui_scale(void) { return g_ui; }
 float ui_width(void) { return (float)g_ui_w / g_ui; }
 float ui_height(void) { return (float)g_ui_h / g_ui; }
@@ -274,6 +277,10 @@ void ui_begin(SDL_Renderer *r, int out_w, int out_h, bool clicked, float click_x
   g_ui_w = out_w;
   g_ui_h = out_h;
   g_ui = out_h >= 1400 ? 3.0f : (out_h >= 700 ? 2.0f : 1.0f);
+  if (g_ui_pref >= 1 && g_ui_pref <= 3) { // the player's size, as far as the panel still fits
+    g_ui = (float)g_ui_pref;
+    while (g_ui > 1 && (float)out_h / g_ui < 240) g_ui -= 1;
+  }
   g_click = clicked;
   g_click_x = click_x / g_ui;
   g_click_y = click_y / g_ui;

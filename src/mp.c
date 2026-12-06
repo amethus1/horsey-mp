@@ -28,6 +28,9 @@
 //   records.c  the record book, stakes and odds, the payout split
 //   panel.c    the panel, the race view, chat, the Records box, click routing
 #include "mp_internal.h"
+#include "horsecode.h"
+#include "worldmap.h"
+uintptr_t hmp_game_base(void); // hook.c
 
 // ---------------------------------------------------------------- state
 
@@ -178,13 +181,20 @@ void opt_load(const char *key, const char *v) {
   if (!strcmp(key, "autostart")) g_auto_start = atoi(v) != 0;
   else if (!strcmp(key, "skiptips")) g_skip_tips = atoi(v) != 0;
   else if (!strcmp(key, "horsecards")) g_horse_cards = atoi(v) != 0;
+  else if (!strcmp(key, "horsecodes")) g_horse_codes = atoi(v) != 0;
+  else if (!strcmp(key, "uisize")) ui_set_size(atoi(v));
+  else if (!strcmp(key, "wider")) wm_set_wider(atoi(v));
+  else if (!strcmp(key, "radar")) g_wild_radar = atoi(v) != 0;
   else if (!strcmp(key, "chimes")) g_chimes = atoi(v) != 0;
   else if (!strcmp(key, "mute")) sound_set_muted(atoi(v) != 0);
 }
 
 void opt_save(char *out, size_t n) {
-  snprintf(out, n, "autostart=%d\nchimes=%d\nmute=%d\nskiptips=%d\nhorsecards=%d\n", g_auto_start ? 1 : 0,
-           g_chimes ? 1 : 0, sound_muted() ? 1 : 0, g_skip_tips ? 1 : 0, g_horse_cards ? 1 : 0);
+  snprintf(out, n,
+           "autostart=%d\nchimes=%d\nmute=%d\nskiptips=%d\nhorsecards=%d\nhorsecodes=%d\nuisize=%d\nwider=%d\n"
+           "radar=%d\n",
+           g_auto_start ? 1 : 0, g_chimes ? 1 : 0, sound_muted() ? 1 : 0, g_skip_tips ? 1 : 0, g_horse_cards ? 1 : 0,
+           g_horse_codes ? 1 : 0, ui_size(), wm_wider(), g_wild_radar ? 1 : 0);
 }
 
 // Chimes for the start of a race: when the countdown begins, and at the start.
@@ -498,7 +508,9 @@ void travel_start(int i) {
 static void travel_step(int64_t now) {
   if (g_travel < 0 || now < g_travel_ms) return;
   const LocalRace *L = race_local();
-  if (L->on_map) hmp_click_world(k_places[g_travel].ex, k_places[g_travel].ey);
+  // (the truck is in the middle of the view: in a wider view the door is nearer it)
+  float z = wm_zoom_now();
+  if (L->on_map) hmp_click_world(160 + (k_places[g_travel].ex - 160) * z, 90 + (k_places[g_travel].ey - 90) * z);
   g_travel = -1;
 }
 
@@ -1113,11 +1125,23 @@ bool mp_command(const char *cmd, const char *rest) {
     const char *t = rest + strspn(rest, " ");
     t += strcspn(t, " ");
     chat_send(t);
-  } else if (!strcmp(sub, "tap")) { // mp tap X Y: a click at window X, Y as the mod sees a real one
+  } else if (!strcmp(sub, "wild")) { // mp wild: the wild animals on screen
+    wm_debug();
+  } else if (!strcmp(sub, "key")) { // mp key C: a letter key, down and up, as the mod sees a real one
+    SDL_Event ev;
+    memset(&ev, 0, sizeof ev);
+    ev.type = SDL_EVENT_KEY_DOWN;
+    ev.key.key = (uint32_t)(unsigned char)arg[0];
+    ev.key.scancode = arg[0] >= 'a' && arg[0] <= 'z' ? 4u + (uint32_t)(arg[0] - 'a') : 0;
+    bool used = mp_event(&ev);
+    ev.type = SDL_EVENT_KEY_UP;
+    mp_event(&ev);
+    hmp_log("mp: key %c %s", arg[0], used ? "used by the mod" : "left to the game");
+  } else if (!strcmp(sub, "tap")) { // mp tap X Y [right]: a click at window X, Y as the mod sees a real one
     SDL_Event ev;
     memset(&ev, 0, sizeof ev);
     ev.type = SDL_EVENT_MOUSE_BUTTON_DOWN;
-    ev.button.button = SDL_BUTTON_LEFT;
+    ev.button.button = strstr(rest, "right") ? SDL_BUTTON_RIGHT : SDL_BUTTON_LEFT;
     ev.button.x = (float)atof(arg);
     ev.button.y = (float)a2;
     bool used = mp_event(&ev);
@@ -1207,6 +1231,20 @@ bool mp_command(const char *cmd, const char *rest) {
       hmp_log("mp: roster %d %s (%d): %s %s %d/%d%s", i, where, r[i].place, r[i].a.kind, r[i].a.name, r[i].a.age,
               r[i].a.max_age, r[i].mine ? " mine" : "");
     }
+  } else if (!strcmp(sub, "packs")) { // mp packs: check the save of every animal (horse codes)
+    static RosterAnimal all[256];
+    int n = cargo_roster(all, 256), bad = 0;
+    for (int i = 0; i < n; i++) {
+      uint8_t g[HORSE_GAME_MAX];
+      char nm[16], why[96], hx[3 * 80 + 1] = "";
+      int len = cargo_save_of(all[i].a.key, nm, g, (int)sizeof g);
+      bool ok = len > 0 && horse_check(g, len, why, sizeof why);
+      bad += !ok;
+      for (int k = 240, w = 0; k < len && w < 3 * 79; k++) w += snprintf(hx + w, sizeof hx - (size_t)w, "%02x ", g[k]);
+      hmp_log("mp: pack %s (%.6s, place %d): %d bytes %s%s | %s", nm, all[i].a.kind, all[i].place, len,
+              ok ? "ok" : "BAD: ", ok ? "" : why, hx);
+    }
+    hmp_log("mp: packs: %d animals, %d bad", n, bad);
   } else if (!strcmp(sub, "cargo")) { // mp cargo: log what is in my truck
     CargoAnimal c[CARGO_MAX];
     int n = cargo_list(c, CARGO_MAX);
