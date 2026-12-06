@@ -14,6 +14,11 @@
 #include <direct.h>
 #include <process.h>
 
+void *plat_sdl_sym(const char *name) {
+  HMODULE sdl = GetModuleHandleA("SDL3.dll");
+  return sdl ? (void *)(uintptr_t)GetProcAddress(sdl, name) : NULL;
+}
+
 uint64_t plat_mono_ns(void) {
   static LARGE_INTEGER freq;
   if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
@@ -78,6 +83,7 @@ bool plat_write_mem(uint64_t addr, const void *in, size_t n) {
 #else
 // ------------------------------------------------------------------- macOS (and Linux,
 // for the unit tests)
+#include <dlfcn.h>
 #include <errno.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -90,6 +96,8 @@ bool plat_write_mem(uint64_t addr, const void *in, size_t n) {
 #include <sys/random.h>
 #include <sys/uio.h>
 #endif
+
+void *plat_sdl_sym(const char *name) { return dlsym(RTLD_DEFAULT, name); }
 
 uint64_t plat_mono_ns(void) {
   struct timespec ts;

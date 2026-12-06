@@ -86,6 +86,7 @@ void host_update(int64_t now) {
   switch (s->phase) {
   case PH_LOBBY:
     if (g_start_request) host_start(now);
+    else host_auto_start(now);
     break;
   case PH_COUNTDOWN:
     if (now >= s->start_at) s->phase = PH_RACING;
@@ -94,14 +95,16 @@ void host_update(int64_t now) {
     host_racing(now);
     break;
   case PH_RESULTS:
-    if (now >= s->phase_end) {
+    if (now >= s->phase_end || (g_next_request && now >= s->phase_end - RESULTS_MS + RESULTS_MIN_MS)) {
+      s->phase_end = now;
       s->phase = PH_LOBBY;
       memset(s->lane_id, 0, sizeof s->lane_id);
       memset(s->lane_horse, 0, sizeof s->lane_horse);
     }
     break;
   }
-  g_start_request = g_end_request = false;
+  g_start_request = g_end_request = g_next_request = false;
+  if (s->phase != PH_LOBBY) s->auto_in = 0;
   s->n = 0;
   for (int i = 0; i < MP_MAX; i++) {
     if (!g_slot[i].used) continue;
@@ -646,6 +649,8 @@ static const char *bind_addr(void) {
 //   name=Rider              my name in sessions
 //   relay=host:port         the relay to meet through (else HMP_RELAY, else none)
 //   join=KQXB               the code or address last joined
+// mp.cfg: the name, the relay, the last game joined, and every option (kept when it
+// changes, see cfg_tick). What is set at launch (HMP_CARE, HMP_RACE...) wins.
 static void cfg_path(char *out, size_t n) { snprintf(out, n, "%s/mp.cfg", hmp_home()); }
 
 void cfg_load(char *name, size_t nn) {
@@ -653,24 +658,64 @@ void cfg_load(char *name, size_t nn) {
   cfg_path(path, sizeof path);
   FILE *f = fopen(path, "r");
   if (!f) return;
+  const char *care_env = getenv("HMP_CARE");
   while (fgets(line, sizeof line, f)) {
     line[strcspn(line, "\r\n")] = 0;
-    if (!strncmp(line, "name=", 5) && line[5]) snprintf(name, nn, "%s", line + 5);
-    else if (!strncmp(line, "relay=", 6)) snprintf(g_relay_str, sizeof g_relay_str, "%s", line + 6);
-    else if (!strncmp(line, "join=", 5)) snprintf(g_last_join, sizeof g_last_join, "%s", line + 5);
+    char *v = strchr(line, '=');
+    if (!v) continue;
+    *v++ = 0;
+    if (!strcmp(line, "name") && *v) snprintf(name, nn, "%s", v);
+    else if (!strcmp(line, "relay")) snprintf(g_relay_str, sizeof g_relay_str, "%s", v);
+    else if (!strcmp(line, "join")) snprintf(g_last_join, sizeof g_last_join, "%s", v);
+    else if (!strcmp(line, "care") && !(care_env && *care_env)) race_set_care(race_care_parse(v));
+    else if (!strcmp(line, "autoenter")) g_auto_enter = atoi(v) != 0;
+    else if (!strcmp(line, "horses") && atoi(v) >= 1 && atoi(v) <= MY_MAX_HORSES) {
+      g_old_want = atoi(v);
+      g_old_want_set = true;
+    } else if (!strcmp(line, "role") && (!strcmp(v, "race") || !strcmp(v, "watch"))) {
+      g_me.racer = !strcmp(v, "race");
+      g_role_chosen = true;
+    } else {
+      opt_load(line, v); // the rest of the options (mp.c)
+    }
   }
   fclose(f);
 }
 
+// The options as mp.cfg keeps them (also to see when they change).
+static void cfg_options(char *out, size_t n) {
+  int care = race_care();
+  int k = snprintf(out, n, "care=%s%s%s%s\nautoenter=%d\n", care ? "" : "none", care & CARE_FOOD ? "food," : "",
+                   care & CARE_REST ? "rest," : "", care & CARE_AGE ? "age," : "", g_auto_enter ? 1 : 0);
+  if (g_old_want_set && k > 0 && (size_t)k < n) k += snprintf(out + k, n - (size_t)k, "horses=%d\n", g_old_want);
+  if (g_role_chosen && !g_lane_manual && k > 0 && (size_t)k < n)
+    k += snprintf(out + k, n - (size_t)k, "role=%s\n", g_me.racer ? "race" : "watch");
+  if (k > 0 && (size_t)k < n) opt_save(out + k, n - (size_t)k);
+}
+
 void cfg_save(void) {
-  char path[1024];
+  char path[1024], opts[512];
   cfg_path(path, sizeof path);
   FILE *f = fopen(path, "w");
   if (!f) return;
   fprintf(f, "name=%s\n", g_me.name);
   if (g_relay_str[0]) fprintf(f, "relay=%s\n", g_relay_str);
   if (g_last_join[0]) fprintf(f, "join=%s\n", g_last_join);
+  cfg_options(opts, sizeof opts);
+  fputs(opts, f);
   fclose(f);
+}
+
+// Twice a second: the options changed (a button, a command), so mp.cfg is written.
+void cfg_tick(void) {
+  static char last[512];
+  static bool have;
+  if (g_frame_n % 30) return;
+  char now[512];
+  cfg_options(now, sizeof now);
+  if (have && strcmp(now, last)) cfg_save();
+  snprintf(last, sizeof last, "%s", now);
+  have = true;
 }
 
 static void session_reset(void) {
@@ -762,6 +807,17 @@ void session_tick(void) {
     net_addr_str(&g_host_addr, a, sizeof a);
     hmp_log("mp: %s is at %s", g_host_str, a);
   }
+}
+
+// Client: the host was there and has said nothing for a while (Wi-Fi, a restart).
+bool host_lost(void) { return g_mode == MODE_CLIENT && g_st_ms && now_ms() - g_st_ms > 8000; }
+
+// Leave, and join the last game again (its code or address).
+void rejoin(void) {
+  char again[64];
+  snprintf(again, sizeof again, "%s", g_last_join);
+  leave_session(NULL);
+  if (again[0]) start_join(again);
 }
 
 // Back to playing alone.

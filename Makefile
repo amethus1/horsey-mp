@@ -15,7 +15,7 @@ OUT := build/tests
 # reach their statics); hook.c (the interposing) and net.c (sockets) are stubbed.
 TEST_SRC := $(wildcard tests/*.c)
 MOD_SRC := src/race.c src/font.c src/cargo.c src/view.c src/scan.c src/plat.c \
-           src/proto.c src/session.c src/records.c src/panel.c src/genes.c
+           src/proto.c src/session.c src/records.c src/panel.c src/genes.c src/sound.c
 
 .PHONY: test clean-tests
 

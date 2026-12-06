@@ -11,6 +11,7 @@
 
 uint64_t plat_mono_ns(void);              // a monotonic clock, in nanoseconds
 uint32_t plat_random32(void);             // a random number from the system
+void *plat_sdl_sym(const char *name);     // an SDL3 function looked up at run time, or NULL
 bool plat_exe_path(char *out, size_t n);  // the running program (the game)
 int plat_getpid(void);
 bool plat_getcwd(char *out, size_t n);

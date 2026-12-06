@@ -5,7 +5,8 @@
 #
 # Each NAME gets build/run/NAME/ with its own save (save/), log (hook.log),
 # screenshots (shots/) and draw dumps (dumps/). The first launch seeds save/
-# with a copy of your real save, so your real ranch is never written to.
+# with a copy of your real save, so your real ranch is never written to. Each launch
+# backs the save up first (backups/, the last five, see tools/backup_save.sh).
 # Optional environment:
 #   SEED=OTHER       seed a new copy's save from build/run/OTHER instead of your save
 #   MUTE=1           seed the copy's settings with sound off
@@ -48,6 +49,8 @@ if [[ ! -e "$SAVE/save1.dat" && -e "$REAL/save1.dat" ]]; then
   cp -p "$REAL/save1.dat" "$SAVE/save1.dat"
   echo "Seeded $SAVE with a copy of your save."
 fi
+# a copy of the save at each launch, the last five kept (build/run/NAME/backups/)
+"$HERE/tools/backup_save.sh" "$NAME" || echo "Note: could not back up the save." >&2
 if [[ ! -e "$SAVE/settings.xml" ]]; then
   IFS=, read -r WX WY WW WH <<<"${WIN:-80,80,1440,810}"
   VOL=100; MUS=100

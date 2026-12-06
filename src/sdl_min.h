@@ -141,6 +141,22 @@ Uint64 SDL_GetTicksNS(void);
 
 char *SDL_GetPrefPath(const char *org, const char *app);
 
+// audio (src/sound.c looks these up at run time, but the hook on the game's stream)
+typedef Uint32 SDL_AudioDeviceID;
+typedef int SDL_AudioFormat; // an enum in SDL3
+typedef struct SDL_AudioSpec {
+  SDL_AudioFormat format;
+  int channels;
+  int freq;
+} SDL_AudioSpec;
+typedef struct SDL_AudioStream SDL_AudioStream;
+typedef void (*SDL_AudioStreamCallback)(void *userdata, SDL_AudioStream *stream, int additional_amount,
+                                        int total_amount);
+#define SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK ((SDL_AudioDeviceID)0xFFFFFFFFu)
+#define SDL_AUDIO_F32 0x8120 // 32-bit float, little-endian
+SDL_AudioStream *SDL_OpenAudioDeviceStream(SDL_AudioDeviceID devid, const SDL_AudioSpec *spec,
+                                           SDL_AudioStreamCallback callback, void *userdata);
+
 bool SDL_PollEvent(SDL_Event *event);
 void SDL_Quit(void);
 

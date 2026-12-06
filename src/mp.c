@@ -46,6 +46,12 @@ bool g_role_chosen;
 
 bool g_start_request;
 bool g_end_request; // the host ends the race now (End race button, mp end)
+bool g_next_request;
+bool g_auto_start;
+int g_repeat_stake;
+uint32_t g_repeat_on;
+int g_repeat_horse;
+static int64_t g_auto_at; // host: when the race starts by itself (0 not yet)
 static int64_t g_first_finish_ms;
 static float g_lane_best[RACE_LANES]; // host: best progress of each lane's horse,
 static int64_t g_lane_ms[RACE_LANES]; // and when it last gained STALL_GAIN
@@ -144,6 +150,34 @@ static Remote *remote_for(uint32_t id, int h, bool create) {
   return free_slot;
 }
 
+// ---------------------------------------------------------------- options
+
+// The options mp.cfg keeps besides the session's own (session.c, cfg_load).
+void opt_load(const char *key, const char *v) {
+  if (!strcmp(key, "autostart")) g_auto_start = atoi(v) != 0;
+  else if (!strcmp(key, "chimes")) g_chimes = atoi(v) != 0;
+  else if (!strcmp(key, "mute")) sound_set_muted(atoi(v) != 0);
+}
+
+void opt_save(char *out, size_t n) {
+  snprintf(out, n, "autostart=%d\nchimes=%d\nmute=%d\n", g_auto_start ? 1 : 0, g_chimes ? 1 : 0, sound_muted() ? 1 : 0);
+}
+
+// Chimes for the start of a race: when the countdown begins, and at the start.
+static void race_chimes(void) {
+  static uint32_t s_ready, s_go;
+  const State *s = &g_st;
+  if (s->phase == PH_COUNTDOWN && s_ready != s->race_id) {
+    s_ready = s->race_id;
+    sound_chime(CHIME_READY);
+  }
+  int64_t since = host_now() - s->start_at;
+  if ((s->phase == PH_COUNTDOWN || s->phase == PH_RACING) && s_go != s->race_id && since >= 0) {
+    s_go = s->race_id;
+    if (since < 2000) sound_chime(CHIME_GO); // (not for a race that was on when I came)
+  }
+}
+
 // ---------------------------------------------------------------- host
 
 void host_start(int64_t now) {
@@ -181,6 +215,35 @@ void host_start(int64_t now) {
   snprintf(msg, sizeof msg, "race %u: %d horse%s of %d racer%s, starting in %d s", s->race_id,
            n, n == 1 ? "" : "s", players, players == 1 ? "" : "s", COUNTDOWN_MS / 1000);
   hmp_log("mp: %s", msg); // everyone's panel shows the start
+}
+
+// Host, in the lobby: with auto-start on, once every racer is ready the race starts by
+// itself AUTO_START_MS later (time to bet); anyone not ready any more calls it off.
+void host_auto_start(int64_t now) {
+  State *s = &g_st;
+  int racers = 0, ready = 0;
+  for (int i = 0; i < MP_MAX; i++) {
+    const Info *p = &g_slot[i].info;
+    if (!g_slot[i].used || !p->racer) continue;
+    racers++;
+    ready += p->ready;
+  }
+  if (!g_auto_start || s->phase != PH_LOBBY || !racers || ready < racers) {
+    g_auto_at = 0;
+    s->auto_in = 0;
+    return;
+  }
+  if (!g_auto_at) {
+    g_auto_at = now + AUTO_START_MS;
+    hmp_log("mp: everyone is ready: the race starts by itself in %d s", AUTO_START_MS / 1000);
+  }
+  if (now >= g_auto_at) {
+    g_auto_at = 0;
+    s->auto_in = 0;
+    host_start(now);
+    return;
+  }
+  s->auto_in = (uint8_t)((g_auto_at - now + 999) / 1000);
 }
 
 static void host_results(int64_t now) {
@@ -564,6 +627,9 @@ static void race_actions(int64_t now) {
         g_last_stake = stake;
         g_last_bet_on = g_me.bet_on;
         g_last_bet_horse = g_me.bet_horse;
+        g_repeat_stake = stake;
+        g_repeat_on = g_me.bet_on;
+        g_repeat_horse = g_me.bet_horse;
         hmp_log("mp: staked $%d on race %u", stake, s->race_id);
       } else {
         note("could not take your bet (no money?)");
@@ -762,6 +828,7 @@ void mp_frame(SDL_Renderer *r, int out_w, int out_h, int win_w, int win_h) {
       g_off_panel = true;
     }
   }
+  cfg_tick();
   if (g_mode == MODE_OFF) {
     parcels_tick(); // animals from before the game closed, and ones that timed out
     draw_offline(r);
@@ -786,6 +853,7 @@ void mp_frame(SDL_Renderer *r, int out_w, int out_h, int win_w, int win_h) {
   }
   travel_step(now);
   if (in_session()) {
+    race_chimes();
     race_actions(now);
     send_my_horse();
     send_my_truck();
@@ -868,6 +936,8 @@ void mp_init(void) {
     g_old_want_set = true;
     g_auto_enter = true; // (tests) the mod puts them out
   }
+  const char *mute = getenv("MUTE"); // MUTE=1 (extra copies): no sound, chimes included
+  if (mute && !strcmp(mute, "1")) sound_set_muted(true);
   const char *autoenter = getenv("HMP_AUTOENTER"); // 1: the mod enters my horses
   if (autoenter && *autoenter) g_auto_enter = atoi(autoenter) != 0;
   const char *host = getenv("HMP_HOST");
@@ -943,6 +1013,16 @@ bool mp_command(const char *cmd, const char *rest) {
     hmp_log("mp: enter %d: %s", atoi(arg), game_enter_scene(atoi(arg)) ? "done" : "not possible");
   } else if (!strcmp(sub, "go")) { // mp go track | old
     travel_start(!strcmp(arg, "old") ? 1 : 0);
+  } else if (!strcmp(sub, "next")) { // host: the results are over, back to the lobby
+    g_next_request = true;
+  } else if (!strcmp(sub, "mute")) { // mp mute 0|1
+    sound_set_muted(atoi(arg) != 0);
+  } else if (!strcmp(sub, "chime")) { // mp chime N: play chime N (0 ready, 1 go, 2 trade, 3 chat)
+    sound_chime(atoi(arg));
+  } else if (!strcmp(sub, "rejoin")) {
+    rejoin();
+  } else if (!strcmp(sub, "autostart")) { // host: mp autostart 0|1
+    g_auto_start = atoi(arg) != 0;
   } else if (!strcmp(sub, "end")) { // host: end the race now, ranked as it stands
     g_end_request = true;
   } else if (!strcmp(sub, "panel")) {

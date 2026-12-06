@@ -490,6 +490,12 @@ static void draw_race_view(SDL_Renderer *r) {
     g_end_request = true;
     hmp_log("mp: the host ended race %u", s->race_id);
   }
+  // ... and after it, go on to the next one (once every game has seen the results)
+  if (s->phase == PH_RESULTS && g_mode == MODE_HOST) {
+    cover_add(W - 128, H - 26, 120, 18);
+    bool can = host_now() >= s->phase_end - RESULTS_MS + RESULTS_MIN_MS;
+    if (ui_button_style(W - 128, H - 26, 120, 18, "Next race", BTN_PRIMARY, false, can)) g_next_request = true;
+  }
   // anyone can go back to their own game during a race or its results (Escape too)
   float bk = ui_text_w(8, "Back to my game (Esc)") + 12;
   if (!lobby && ui_button(W - bk - 8 - (end_btn ? 86 : 0), 8, bk, 16, "Back to my game (Esc)", false, true)) {
@@ -743,6 +749,7 @@ void on_chat(const Hdr *h, const uint8_t *body, int len) {
     if ((unsigned char)*p < ' ' || (unsigned char)*p > '~') *p = '?';
   const Info *p = player(h->from);
   chat_add(h->from, p ? p->name : "someone", text);
+  sound_chime(CHIME_CHAT);
 }
 
 // Their last line, while it is fresh ("" none).
@@ -857,6 +864,12 @@ static void status_line(char *t, size_t tn, char *hint, size_t hn, Rgba *col) {
     *col = C_RED;
     return;
   }
+  if (host_lost()) {
+    snprintf(t, tn, "Lost touch with the host");
+    snprintf(hint, hn, "Press Rejoin (it may have restarted), or wait.");
+    *col = C_RED;
+    return;
+  }
   if (!in_session()) {
     if (now_ms() - g_joined_ms < 4000) { // the first answer takes a moment
       snprintf(t, tn, "Connecting to %s...", g_host_str);
@@ -866,6 +879,12 @@ static void status_line(char *t, size_t tn, char *hint, size_t hn, Rgba *col) {
       snprintf(hint, hn, "Is the host's game running, and the code right?");
       *col = C_RED;
     }
+    return;
+  }
+  if (s->phase == PH_LOBBY && s->auto_in) {
+    snprintf(t, tn, "Everyone is ready: the race starts in %d s", s->auto_in);
+    snprintf(hint, hn, "Bets close when it starts.");
+    *col = C_GREEN;
     return;
   }
   if (s->phase == PH_COUNTDOWN) {
@@ -958,6 +977,10 @@ static float panel_top(float x0, float y0, float pw) {
   float hw = ui_text_w(8, "Hide (Tab)") + 10, cw0 = ui_text_w(8, "Chat (T)") + 10;
   if (ui_button(x + w - hw - cw0 - 4, y + 3, cw0, 12, "Chat (T)", false, in_session())) chat_open();
   if (ui_button(x + w - hw, y + 3, hw, 12, "Hide (Tab)", false, true)) g_panel = false;
+  const char *snd = sound_muted() ? "Muted" : "Sound";
+  float sw = ui_text_w(8, "Muted") + 10, sx = x + w - hw - cw0 - sw - 8;
+  if (ui_button(sx, y + 3, sw, 12, snd, sound_muted(), true)) sound_set_muted(!sound_muted());
+  if (ui_hover(sx, y + 3, sw, 12)) ui_tooltip(sound_muted() ? "The game is muted. Click for sound." : "Click to mute the game (and the chimes).");
   y += 23;
   char money[24] = "";
   if (g_me.money >= 0) snprintf(money, sizeof money, "$%d", g_me.money);
@@ -998,6 +1021,10 @@ static float panel_top(float x0, float y0, float pw) {
       ui_text_fit(x, y + 3, 8, C_DIM, right - x - 4, "%s", g_host_str);
   }
   if (ui_button_style(right, y, 44, 13, "Leave", BTN_DANGER, false, true)) leave_session("left the session");
+  if (host_lost()) { // the host has gone quiet: one click to join again
+    float rw = ui_text_w(8, "Rejoin") + 12;
+    if (ui_button_style(right - rw - 4, y, rw, 13, "Rejoin", BTN_PRIMARY, false, true)) rejoin();
+  }
   y += 18;
   // what now: a coloured note
   char t[80], hint[96];
@@ -1224,7 +1251,24 @@ static float panel_race(float x, float y, float w) {
   } else if (g_me.bet > 0) {
     ui_text_fit(x, y, 8, C_RED, w, "Press Back on a horse to bet on it.");
   } else {
-    ui_text(x, y, 8, C_DIM, "No bet yet.");
+    // the same bet as last time, in one click, while that horse is racing
+    const Info *rp = g_repeat_stake > 0 ? player(g_repeat_on) : NULL;
+    if (can_bet && rp && rp->racer && rp->nh > g_repeat_horse && g_me.money != 0) {
+      char nm[48], lab[80];
+      horse_name(nm, sizeof nm, g_repeat_on, g_repeat_horse, rp->nh > 1);
+      int amt = g_me.money > 0 && g_repeat_stake > g_me.money ? g_me.money : g_repeat_stake;
+      snprintf(lab, sizeof lab, "Repeat: $%d on %s", amt, nm);
+      float bw = ui_text_w(8, lab) + 12;
+      if (bw > w) bw = w;
+      if (ui_button(x, y - 3, bw, 13, lab, false, true)) {
+        g_me.bet_on = g_repeat_on;
+        g_me.bet_horse = (uint8_t)g_repeat_horse;
+        g_me.bet = amt;
+      }
+      if (ui_hover(x, y - 3, bw, 13)) ui_tooltip("Bet the same as last race again.");
+    } else {
+      ui_text(x, y, 8, C_DIM, "No bet yet.");
+    }
   }
   y += lh;
 
@@ -1244,6 +1288,12 @@ static float panel_race(float x, float y, float w) {
       y += 22;
     } else if (s->phase == PH_RACING) {
       if (ui_button_style(x, y, 110, 18, "End race", BTN_DANGER, false, true)) g_end_request = true;
+      y += 22;
+    } else if (s->phase == PH_RESULTS) {
+      bool can = host_now() >= s->phase_end - RESULTS_MS + RESULTS_MIN_MS;
+      if (ui_button_style(x, y, 110, 18, "Next race", BTN_PRIMARY, false, can)) g_next_request = true;
+      ui_text_fit(x + 118, y + 5, 8, C_DIM, w - 118, "or by itself in %d s",
+                  (int)((s->phase_end - host_now() + 999) / 1000));
       y += 22;
     }
   }
@@ -1422,6 +1472,24 @@ static float panel_options(float x, float y, float w) {
     ui_tooltip(g_auto_enter ? "The mod takes your horse to the Paddock at the race track (paying the $25 entry) and "
                               "puts your horses on the Old track's start line. Click: you do it yourself."
                             : "You put your horses in the race yourself. Click: the mod does it for you, at both tracks.");
+  y += 18;
+  if (g_mode == MODE_HOST) {
+    ui_text(x, y + 2, 8, C_DIM, "Start races");
+    if (ui_button(x + 92, y, 150, 13, g_auto_start ? "when all are ready" : "when I press Start", g_auto_start, true))
+      g_auto_start = !g_auto_start;
+    if (ui_hover(x + 92, y, 150, 13))
+      ui_tooltip("When all are ready: once every racer is ready the race starts by itself %d seconds later "
+                 "(time to bet). Anyone not ready any more stops it.", AUTO_START_MS / 1000);
+    y += 18;
+  }
+  ui_text(x, y + 2, 8, C_DIM, "Chimes");
+  if (ui_button(x + 92, y, 150, 13, g_chimes ? "on" : "off", g_chimes, true)) {
+    g_chimes = !g_chimes;
+    if (g_chimes) sound_chime(CHIME_READY);
+  }
+  if (ui_hover(x + 92, y, 150, 13))
+    ui_tooltip("A soft chime when a race counts down and starts, when someone asks to trade, and for chat. "
+               "Sound (top of the panel) mutes everything.");
   y += 18;
   if (g_me.racer) { // no horse of my own: race the game's horse in a lane (tests)
     ui_text(x, y + 2, 8, C_DIM, "Test: lane");

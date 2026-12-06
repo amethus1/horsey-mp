@@ -7,6 +7,7 @@
 #include "hmp.h"
 #include "cargo.h"
 #include "genes.h"
+#include "sound.h"
 #include "game.h"
 #include "map.h"
 #include "net.h"
@@ -25,6 +26,8 @@
 
 #define COUNTDOWN_MS 5000
 #define RESULTS_MS 15000
+#define RESULTS_MIN_MS 3000 // the host's Next race waits this long: every game sees the results
+#define AUTO_START_MS 10000 // auto-start: time to bet once everyone is ready
 #define FINISH_GRACE_MS 30000 // others get this long after the first horse finishes
 #define STALL_MS 15000        // a horse that gains less than STALL_GAIN of the track in
 #define STALL_GAIN 0.1f       // this long is out: fallen, or on its back and kicking
@@ -163,6 +166,12 @@ void on_got(const Hdr *h, const uint8_t *body, int len);
 void set_name(const char *name);
 void cfg_load(char *name, size_t nn);
 void cfg_save(void);
+void cfg_tick(void);
+bool host_lost(void);
+void rejoin(void);
+// The options other than the session's own (mp.c): one key=value line each.
+void opt_load(const char *key, const char *value);
+void opt_save(char *out, size_t n);
 bool start_host(int port);
 bool start_join(const char *addr);
 void leave_session(const char *why);
@@ -182,6 +191,12 @@ extern bool g_old_want_set;
 extern bool g_role_chosen;
 extern bool g_start_request;
 extern bool g_end_request;
+extern bool g_next_request; // host: the results are over (Next race)
+extern bool g_auto_start;   // host: start races by themselves once everyone is ready
+extern int g_repeat_stake;  // my last stake, and on what, for Repeat
+extern uint32_t g_repeat_on;
+extern int g_repeat_horse;
+void host_auto_start(int64_t now);
 extern int g_last_payout;
 extern int g_last_stake;
 extern uint32_t g_last_bet_on;

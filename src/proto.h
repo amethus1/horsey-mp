@@ -15,7 +15,7 @@
 
 enum { PH_LOBBY = 0, PH_COUNTDOWN, PH_RACING, PH_RESULTS };
 enum { PK_INFO = 1, PK_STATE, PK_PING, PK_PONG, PK_POSE, PK_BYE, PK_TRUCK, PK_CARGO, PK_ANIMAL, PK_GOT, PK_CHAT, PK_LOAN, PK_ACK };
-#define PROTO_VERSION 13 // players need the same mod version to see each other
+#define PROTO_VERSION 14 // players need the same mod version to see each other
 #define CHAT_LEN 96 // PK_CHAT: one line of text, ended by a 0
 
 // Messages that must arrive (PK_CHAT, PK_LOAN) start with this: who it is for (0 =
@@ -108,7 +108,7 @@ typedef struct __attribute__((packed)) {
   uint32_t race_id;
   uint8_t phase, n;
   uint8_t pool_to_owner; // results: nobody backed the winner, so its owner took the pool
-  uint8_t pad;
+  uint8_t auto_in;       // lobby: everyone is ready, the race starts by itself in this many s
   int64_t start_at;  // host clock ms when the race starts
   int64_t phase_end; // host clock ms when the results close
   uint32_t lane_id[RACE_LANES]; // the racer in each lane of the shared race

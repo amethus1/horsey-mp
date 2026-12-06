@@ -435,6 +435,12 @@ static void hist_add(const char *with, const char *gave, const char *got) {
 
 // Each frame: apply a trade the host has marked done, once.
 void trade_update(void) {
+  static uint32_t s_asked; // the last request to me that chimed
+  const Trade *rq = my_trade();
+  if (rq && rq->status == TR_ASKED && rq->b == g_me.id && rq->id != s_asked) {
+    s_asked = rq->id;
+    sound_chime(CHIME_TRADE);
+  }
   for (int i = 0; i < TRADES; i++) {
     const Trade *t = &g_st.trade[i];
     bool mine_a = t->a == g_me.id, mine_b = t->b == g_me.id;

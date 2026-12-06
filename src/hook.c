@@ -34,6 +34,7 @@
 #include "plat.h"
 #include "race.h"
 #include "sdl_min.h"
+#include "sound.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -1245,6 +1246,22 @@ static void hmp_Quit(void) {
 }
 DYLD_INTERPOSE(hmp_Quit, SDL_Quit)
 
+// The game's sound: each stream it opens is noted, so the panel can mute it (src/sound.c).
+static SDL_AudioStream *hmp_OpenAudioDeviceStream(SDL_AudioDeviceID devid, const SDL_AudioSpec *spec,
+                                                  SDL_AudioStreamCallback callback, void *userdata) {
+  HOOK_ENTRY();
+#ifdef _WIN32
+  typedef SDL_AudioStream *(*OpenFn)(SDL_AudioDeviceID, const SDL_AudioSpec *, SDL_AudioStreamCallback, void *);
+  OpenFn real = (OpenFn)(uintptr_t)plat_sdl_sym("SDL_OpenAudioDeviceStream"); // (not imported: see SDL3.def)
+  SDL_AudioStream *s = real ? real(devid, spec, callback, userdata) : NULL;
+#else
+  SDL_AudioStream *s = SDL_OpenAudioDeviceStream(devid, spec, callback, userdata);
+#endif
+  sound_game_stream(s);
+  return s;
+}
+DYLD_INTERPOSE(hmp_OpenAudioDeviceStream, SDL_OpenAudioDeviceStream)
+
 #ifdef _WIN32
 // ---------------------------------------------------------------- Windows: the hooks
 //
@@ -1269,6 +1286,7 @@ static const struct {
     {"SDL_GetPrefPath", (void *)hmp_GetPrefPath},
     {"SDL_PollEvent", (void *)hmp_PollEvent},
     {"SDL_Quit", (void *)hmp_Quit},
+    {"SDL_OpenAudioDeviceStream", (void *)hmp_OpenAudioDeviceStream},
 };
 #define N_HOOKS (sizeof k_hooks / sizeof k_hooks[0])
 
