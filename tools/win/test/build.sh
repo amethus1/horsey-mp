@@ -14,6 +14,6 @@ CFLAGS=(-std=gnu11 -O1 -g -Wall -Wextra -Wno-unused-parameter -D__USE_MINGW_ANSI
 "$CC" "${CFLAGS[@]}" -o "$OUT/Crispr.exe" "$ROOT/tools/win/test/fake_game.c" \
   "$OUT/libSDL3_fake_game.a" -static-libgcc
 "$CC" "${CFLAGS[@]}" -Wno-format-truncation -I"$ROOT/src" -o "$OUT/hmp_tests.exe" \
-  "$ROOT"/tests/*.c "$ROOT"/src/{race,font,cargo,view,scan,plat,proto,session,records,panel,genes,sound}.c \
+  "$ROOT"/tests/*.c "$ROOT"/src/{race,font,cargo,view,scan,plat,proto,session,records,panel,genes,sound,horsecode,profile,worldmap}.c \
   -lm -static-libgcc
 echo "Built $OUT"

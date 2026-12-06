@@ -177,7 +177,13 @@ static void test_ranches(void) {
   put(path, "main v0");
   snprintf(path, sizeof path, "%s/restore.txt", home); // noted last time: Main goes back
   put(path, "Main\nsave1-20261201-100000.dat\n");
+#if defined(_WIN32)
+  static char env[700];
+  snprintf(env, sizeof env, "HMP_HOME=%s", home);
+  _putenv(env);
+#else
   setenv("HMP_HOME", home, 1);
+#endif
 
   char save[1024];
   snprintf(save, sizeof save, "%s", main_dir);
