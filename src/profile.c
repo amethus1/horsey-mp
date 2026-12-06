@@ -332,3 +332,10 @@ bool profile_restore_next(const char *file) {
 }
 
 const char *profile_restore_waiting(void) { return g_restore; }
+
+bool profile_backups_dir(char *out, size_t n) {
+  if (!g_ready || !out || !n) return false;
+  backup_dir_of(g_now, out, n);
+  plat_mkdir(out);
+  return true;
+}

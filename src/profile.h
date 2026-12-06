@@ -41,3 +41,5 @@ void profile_backup_label(const char *file, char *out, size_t n);
 // Go back to that backup at the next start ("" or NULL: not any more).
 bool profile_restore_next(const char *file);
 const char *profile_restore_waiting(void); // the backup the next start goes back to ("" none)
+// Path to the current ranch's backups folder (creating it if needed).
+bool profile_backups_dir(char *out, size_t n);

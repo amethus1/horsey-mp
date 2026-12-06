@@ -43,3 +43,5 @@ typedef struct {
 int map_others(MapOther *out, int max);
 // The panel is open this frame, out to right_px (output px): labels at the edge keep clear.
 void map_panel_at(float right_px);
+// Boxes of the map labels drawn this frame (output px), so other edge pills avoid them.
+int map_edge_boxes(SDL_FRect *out, int max);

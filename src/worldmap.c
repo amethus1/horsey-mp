@@ -453,10 +453,13 @@ static int g_nruns, g_tw, g_th;
 static float g_bz = 1, g_bx, g_by; // the world map's zoom, and its centre (world px)
 static bool g_lclick, g_rclick;
 static float g_wclick_x, g_wclick_y; // output px
+static bool g_wdown, g_wdrag;        // left-drag pan when zoomed in
+static float g_wdown_x, g_wdown_y, g_wlast_x, g_wlast_y;
 static bool g_way;
 static float g_way_x, g_way_y;
 
 bool wm_open(void) { return g_open; }
+bool wm_available(void) { return wm_ok(); }
 
 // The tiles, as runs of one colour (once per opening: the land does not change).
 static bool read_tiles(void) {
@@ -508,6 +511,7 @@ static void open_map(bool on) {
   g_open = on;
   g_bz = 1;
   g_lclick = g_rclick = false;
+  g_wdown = g_wdrag = false;
   if (!on) return;
   // what is out there, for the log
   g_wild_frame = ~0ull;
@@ -527,6 +531,10 @@ static void open_map(bool on) {
   hmp_log("worldmap: open; %d wild animals, %d rare:%s", g_nwild, rare, line);
 }
 
+void wm_toggle(void) {
+  if (!g_view_on && wm_ok()) open_map(!g_open);
+}
+
 bool wm_key(const SDL_Event *e) {
   if (e->type != SDL_EVENT_KEY_DOWN && e->type != SDL_EVENT_KEY_UP) return false;
   bool m = e->key.key == 'm', esc = e->key.scancode == 41;
@@ -535,12 +543,58 @@ bool wm_key(const SDL_Event *e) {
   return true;
 }
 
+static bool view_wheel(float dy);
+typedef struct {
+  float x, y, w, h; // the map's square, UI units
+  float per;        // UI units per world px
+  float ox, oy;     // world px at the square's top-left
+} Frame;
+static Frame frame_now(void);
+
 bool wm_mouse(const SDL_Event *e, float px, float py) {
   if (!g_open) return false;
+  if (e->type == SDL_EVENT_MOUSE_MOTION) {
+    if (g_wdown && g_bz > 1) {
+      if (!g_wdrag && hypotf(px - g_wdown_x, py - g_wdown_y) > 4.0f) g_wdrag = true;
+      if (g_wdrag) {
+        Frame f = frame_now();
+        float k = ui_scale();
+        if (k > 0 && f.per > 0) {
+          g_bx -= (px - g_wlast_x) / (k * f.per);
+          g_by -= (py - g_wlast_y) / (k * f.per);
+        }
+      }
+      g_wlast_x = px;
+      g_wlast_y = py;
+    }
+    return false;
+  }
   if (e->type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
-    if (e->button.button == SDL_BUTTON_LEFT) g_lclick = true;
-    if (e->button.button == SDL_BUTTON_RIGHT) g_rclick = true;
-    g_wclick_x = px, g_wclick_y = py;
+    if (e->button.button == SDL_BUTTON_LEFT) {
+      Frame f = frame_now();
+      float k = ui_scale();
+      bool in_map = k > 0 && px / k >= f.x && px / k < f.x + f.w && py / k >= f.y && py / k < f.y + f.h;
+      if (g_bz > 1 && in_map) {
+        g_wdown = true;
+        g_wdrag = false;
+        g_wdown_x = g_wlast_x = px;
+        g_wdown_y = g_wlast_y = py;
+      } else {
+        g_wdown = g_wdrag = false;
+        g_lclick = true;
+        g_wclick_x = px, g_wclick_y = py;
+      }
+    }
+    if (e->button.button == SDL_BUTTON_RIGHT) {
+      g_rclick = true;
+      g_wclick_x = px, g_wclick_y = py;
+    }
+  } else if (e->type == SDL_EVENT_MOUSE_BUTTON_UP && e->button.button == SDL_BUTTON_LEFT && g_wdown) {
+    if (!g_wdrag) {
+      g_lclick = true;
+      g_wclick_x = px, g_wclick_y = py;
+    }
+    g_wdown = g_wdrag = false;
   }
   return true; // the game under it sees no clicks
 }
@@ -554,14 +608,7 @@ static void map_rect(float *x, float *y, float *w, float *h) {
   *x = (W - *w) / 2, *y = top + 6 + (ah - *h) / 2;
 }
 
-static bool view_wheel(float dy);
-
 // world px -> UI units on the world map
-typedef struct {
-  float x, y, w, h; // the map's square, UI units
-  float per;        // UI units per world px
-  float ox, oy;     // world px at the square's top-left
-} Frame;
 
 static Frame frame_now(void) {
   Frame f;
@@ -647,6 +694,19 @@ static void flag(float x, float y, float s, Rgba c) {
   ui_rect(x + 0.5f * s, y - 9 * s, 5 * s, 3.5f * s, c);
 }
 
+static void wm_set_zoom(float nz, const Frame *f) {
+  nz = fmaxf(1.0f, fminf(8.0f, nz));
+  if (nz == g_bz) return;
+  if (g_bz <= 1) {
+    g_bx = (float)g_tw * TILE * 0.5f;
+    g_by = (float)g_th * TILE * 0.5f;
+  } else {
+    g_bx = f->ox + (f->w * 0.5f) / f->per;
+    g_by = f->oy + (f->h * 0.5f) / f->per;
+  }
+  g_bz = nz;
+}
+
 static void draw_world(SDL_Renderer *r) {
   bool lclick = g_lclick, rclick = g_rclick;
   g_lclick = g_rclick = false;
@@ -656,13 +716,44 @@ static void draw_world(SDL_Renderer *r) {
   float mx = g_mouse_x / k, my = g_mouse_y / k;
   ui_rect(0, 0, W, H, (Rgba){20, 24, 30, 215});
   Frame f = frame_now();
+  float tx = 0, ty = 0;
+  bool have_truck = read_xy(PATH_TRUCK_XY, &tx, &ty);
   ui_frame(f.x - 2, f.y - 2, f.w + 4, f.h + 4, 2, rgb(250, 246, 230));
-  ui_text_shadow(f.x, 6, 10, rgb(255, 255, 255), "World map");
-  if (ui_button(f.x + f.w - 70, 4, 70, 14, "Close (M)", false, true)) {
+  float tw_title = ui_text_shadow(f.x, 6, 10, rgb(255, 255, 255), "World map");
+  if (g_bz > 1)
+    tw_title += 6 + ui_text_shadow(f.x + tw_title + 6, 7, 8, rgb(255, 214, 60), "%.0fx", g_bz);
+  float bx = f.x + f.w - 64;
+  if (ui_button(bx, 4, 64, 14, "Close (M)", false, true)) {
     open_map(false);
     ui_end();
     return;
   }
+  if (bx - 64 > f.x + tw_title + 8) {
+    bx -= 20;
+    if (ui_button(bx, 4, 16, 14, "+", false, g_bz < 8)) wm_set_zoom(g_bz * 2, &f);
+    if (ui_hover(bx, 4, 16, 14)) ui_tooltip("Zoom in (mouse wheel).");
+    bx -= 24;
+    if (ui_button(bx, 4, 20, 14, "1x", g_bz <= 1, g_bz > 1)) wm_set_zoom(1, &f);
+    if (ui_hover(bx, 4, 20, 14)) ui_tooltip("Show the whole world.");
+    bx -= 20;
+    if (ui_button(bx, 4, 16, 14, "-", false, g_bz > 1)) wm_set_zoom(g_bz / 2, &f);
+    if (ui_hover(bx, 4, 16, 14)) ui_tooltip("Zoom out (mouse wheel).");
+  }
+  if (have_truck && bx - 32 > f.x + tw_title + 8) {
+    bx -= 32;
+    if (ui_button(bx, 4, 28, 14, "Me", false, true)) {
+      if (g_bz < 2) g_bz = 2;
+      g_bx = tx, g_by = ty;
+      f = frame_now();
+    }
+    if (ui_hover(bx, 4, 28, 14)) ui_tooltip("Center the map on your truck.");
+  }
+  if (g_way && bx - 62 > f.x + tw_title + 8) {
+    bx -= 62;
+    if (ui_button(bx, 4, 58, 14, "Clear flag", false, true)) g_way = false;
+    if (ui_hover(bx, 4, 58, 14)) ui_tooltip("Remove the waypoint flag.");
+  }
+  f = frame_now();
   draw_land(r, &f);
   bool inside = mx >= f.x && mx < f.x + f.w && my >= f.y && my < f.y + f.h;
   ui_clip(f.x, f.y, f.w, f.h);
@@ -712,23 +803,52 @@ static void draw_world(SDL_Renderer *r) {
   if (g_way) flag(fx(&f, g_way_x), fy(&f, g_way_y), 1.0f, rgb(230, 40, 60));
   MapOther o[8];
   int no = map_others(o, 8);
+  int hot_o = -1;
+  float hot_od = 7;
   for (int i = 0; i < no; i++) {
     float x = fx(&f, o[i].x), y = fy(&f, o[i].y);
     ui_rect(x - 3, y - 3, 6, 6, rgb(255, 255, 255));
     ui_rect(x - 2, y - 2, 4, 4, o[i].col);
     ui_text_shadow(x + 5, y - 4, 7, o[i].col, "%s", o[i].name);
+    float d = inside && hot < 0 ? hypotf(mx - x, my - y) : 1e9f;
+    if (d < hot_od) hot_od = d, hot_o = i;
   }
-  float tx, ty;
-  if (read_xy(PATH_TRUCK_XY, &tx, &ty)) {
+  if (have_truck) {
     float x = fx(&f, tx), y = fy(&f, ty);
     ui_rect(x - 4, y - 4, 8, 8, rgb(255, 255, 255));
     ui_rect(x - 3, y - 3, 6, 6, rgb(220, 30, 40));
     ui_text_shadow(x + 6, y - 4, 7, rgb(255, 255, 255), "You");
   }
+  // compact legend at the bottom-left inside the frame
+  if (f.w >= 170) {
+    float lw = 112 + (no ? 42 : 0) + (g_way ? 32 : 0);
+    float lx = f.x + 4, ly = f.y + f.h - 13;
+    ui_rect(lx, ly, lw, 10, (Rgba){20, 24, 30, 180});
+    lx += 4;
+    ui_rect(lx, ly + 2.5f, 5, 5, rgb(255, 255, 255));
+    ui_rect(lx + 1, ly + 3.5f, 3, 3, rgb(110, 60, 30));
+    lx += 7 + ui_text(lx + 7, ly + 1.5f, 7, rgb(235, 235, 235), "Place") + 6;
+    ui_rect(lx, ly + 3, 4, 4, rgb(255, 196, 0));
+    lx += 6 + ui_text(lx + 6, ly + 1.5f, 7, rgb(235, 235, 235), "Rare") + 6;
+    ui_rect(lx, ly + 2.5f, 5, 5, rgb(255, 255, 255));
+    ui_rect(lx + 1, ly + 3.5f, 3, 3, rgb(220, 30, 40));
+    lx += 7 + ui_text(lx + 7, ly + 1.5f, 7, rgb(235, 235, 235), "You") + 6;
+    if (no) {
+      ui_rect(lx, ly + 2.5f, 5, 5, rgb(255, 255, 255));
+      ui_rect(lx + 1, ly + 3.5f, 3, 3, o[0].col);
+      lx += 7 + ui_text(lx + 7, ly + 1.5f, 7, rgb(235, 235, 235), "Friend") + 6;
+    }
+    if (g_way) {
+      ui_rect(lx, ly + 2, 1, 6, rgb(220, 210, 190));
+      ui_rect(lx + 1, ly + 2, 4, 3, rgb(230, 40, 60));
+      ui_text(lx + 7, ly + 1.5f, 7, rgb(235, 235, 235), "Flag");
+    }
+  }
   ui_unclip();
   // what the mouse is over, and the clicks
   int here = game_scene();
-  char hint[120] = "";
+  int hot_w = -1;
+  char hint[140] = "";
   if (hot >= 0) {
     float wx, wy;
     char nm[28];
@@ -750,21 +870,38 @@ static void draw_world(SDL_Renderer *r) {
         note("could not go there");
       }
     }
+  } else if (hot_o >= 0) {
+    float x = fx(&f, o[hot_o].x), y = fy(&f, o[hot_o].y);
+    ui_frame(x - 5, y - 5, 10, 10, 1, rgb(255, 210, 0));
+    snprintf(hint, sizeof hint, "%s (%s).  Right-click: a waypoint there.", o[hot_o].name,
+             o[hot_o].on_map ? "driving" : "in a place");
   } else if (inside) {
-    // a wild animal under the mouse
+    // closest wild animal under the mouse (generous 7-unit radius)
+    float hot_wd = 7;
     for (int i = 0; i < g_nwild; i++) {
       const Wild *w = &g_wild[i];
-      if ((!w->rare && g_bz < 2) || hypotf(fx(&f, w->x) - mx, fy(&f, w->y) - my) > 3) continue;
-      if (w->beast) snprintf(hint, sizeof hint, "A wild %s.", w->tag);
-      else if (w->rare) snprintf(hint, sizeof hint, "A wild horse: %s.", w->tag);
-      else snprintf(hint, sizeof hint, "A wild horse.");
-      break;
+      if (!w->rare && g_bz < 2) continue;
+      float d = hypotf(fx(&f, w->x) - mx, fy(&f, w->y) - my);
+      if (d < hot_wd) hot_wd = d, hot_w = i;
     }
-    if (!hint[0]) snprintf(hint, sizeof hint, "Right-click: a waypoint here.  The wheel zooms.");
+    if (hot_w >= 0) {
+      const Wild *w = &g_wild[hot_w];
+      float x = fx(&f, w->x), y = fy(&f, w->y);
+      ui_frame(x - 4, y - 4, 8, 8, 1, rgb(255, 214, 60));
+      if (w->beast) snprintf(hint, sizeof hint, "A wild %s.  Right-click: a waypoint there.", w->tag);
+      else if (w->rare) snprintf(hint, sizeof hint, "A wild horse: %s.  Right-click: a waypoint there.", w->tag);
+      else snprintf(hint, sizeof hint, "A wild horse.  Right-click: a waypoint there.");
+    }
+    if (!hint[0])
+      snprintf(hint, sizeof hint,
+               g_bz > 1 ? "Drag to pan.  Right-click: a waypoint here.  The wheel zooms."
+                        : "Right-click: a waypoint here.  The wheel zooms.");
   }
   if (rclick && inside) {
     float wx = f.ox + (g_wclick_x / k - f.x) / f.per, wy = f.oy + (g_wclick_y / k - f.y) / f.per;
     if (hot >= 0) game_scene_xy(hot, &wx, &wy);
+    else if (hot_o >= 0) wx = o[hot_o].x, wy = o[hot_o].y;
+    else if (hot_w >= 0) wx = g_wild[hot_w].x, wy = g_wild[hot_w].y;
     if (g_way && hypotf(wx - g_way_x, wy - g_way_y) * f.per < 6) {
       g_way = false; // right-click on it again: gone
     } else {
@@ -772,15 +909,15 @@ static void draw_world(SDL_Renderer *r) {
       g_way_x = wx, g_way_y = wy;
     }
   }
-  ui_text_shadow(f.x, f.y + f.h + 5, 8, rgb(235, 235, 235), "%s",
-                 hint[0] ? hint : "Click a place to go in.  Right-click: a waypoint.  The wheel zooms.  M: close.");
+  ui_text_fit(f.x, f.y + f.h + 5, 8, rgb(235, 235, 235), f.w, "%s",
+              hint[0] ? hint : "Click a place to go in.  Right-click: a waypoint.  The wheel zooms.  M: close.");
   ui_end();
 }
 
 // ---------------------------------------------------------------- over the map view
 
-// the arrows drawn this frame, so the next keeps clear of them
-static float g_pills[8][4];
+// the arrows drawn this frame (including map.c's player labels), so the next keeps clear
+static float g_pills[16][4];
 static int g_npills;
 
 static void edge_pill(float sx, float sy, float W, float H, Rgba bg, Rgba fg, const char *what, float dist) {
@@ -794,15 +931,17 @@ static void edge_pill(float sx, float sy, float W, float H, Rgba bg, Rgba fg, co
   float w = ui_text_w(8, t) + 6, x = ex - w / 2, y = ey - 4;
   if (x < 2) x = 2;
   if (x + w > W - 2) x = W - 2 - w;
-  for (int tries = 0; tries < 8; tries++) { // a free spot: down (or up at the bottom) a line at a time
+  if (g_panel_frame + 2 >= g_frame_n && g_panel_right > 0 && x < g_panel_right + 4 && y + 10 > H * 0.155f)
+    x = g_panel_right + 4;
+  for (int tries = 0; tries < 12; tries++) { // a free spot: down (or up at the bottom) a line at a time
     bool clash = false;
     for (int j = 0; j < g_npills && !clash; j++)
       clash = x < g_pills[j][2] && x + w > g_pills[j][0] && y - 2 < g_pills[j][3] && y + 10 > g_pills[j][1];
     if (!clash) break;
     y += y > H / 2 ? -12 : 12;
   }
-  if (g_npills < 8) g_pills[g_npills][0] = x, g_pills[g_npills][1] = y - 2, g_pills[g_npills][2] = x + w,
-                    g_pills[g_npills++][3] = y + 10;
+  if (g_npills < 16) g_pills[g_npills][0] = x, g_pills[g_npills][1] = y - 2, g_pills[g_npills][2] = x + w,
+                     g_pills[g_npills++][3] = y + 10;
   ui_pill(x, y, bg, fg, "%s", t);
 }
 
@@ -820,13 +959,22 @@ static void draw_over_map(SDL_Renderer *r) {
   ui_begin(r, g_out_w, g_out_h, false, 0, 0);
   float k = ui_scale(), W = ui_width(), H = ui_height(), u = s / k; // UI units per world px
   g_npills = 0;
+  SDL_FRect mbox[8];
+  int nm = map_edge_boxes(mbox, 8);
+  for (int i = 0; i < nm && g_npills < 16; i++) {
+    g_pills[g_npills][0] = mbox[i].x / k;
+    g_pills[g_npills][1] = mbox[i].y / k;
+    g_pills[g_npills][2] = (mbox[i].x + mbox[i].w) / k;
+    g_pills[g_npills][3] = (mbox[i].y + mbox[i].h) / k;
+    g_npills++;
+  }
   if (g_wild_radar) {
     read_wild();
     // rare ones in view: a ring and their word; near ones out of view: an arrow (the
     // nearest three, within 40 tiles)
     int near[3] = {-1, -1, -1};
     float nd[3] = {1e30f, 1e30f, 1e30f};
-    float blink = (float)(hmp_frame() % 60) / 60.0f;
+    float blink = 0.5f + 0.5f * sinf((float)hmp_frame() * 0.12f);
     for (int i = 0; i < g_nwild; i++) {
       const Wild *w = &g_wild[i];
       if (!w->rare) continue;

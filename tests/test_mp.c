@@ -930,13 +930,17 @@ static void test_share_at_host(void) {
 // The Options saved in mp.cfg come back as they were.
 static void test_options_round_trip(void) {
   bool keep[5] = {g_auto_start, g_chimes, g_skip_tips, sound_muted(), g_horse_cards};
+  float kpx = g_panel_ox, kpy = g_panel_oy;
   for (int pass = 0; pass < 2; pass++) {
     g_auto_start = pass == 0, g_chimes = pass != 0, g_skip_tips = pass == 0, g_horse_cards = pass != 0;
+    g_panel_ox = pass == 0 ? 120.0f : -1.0f;
+    g_panel_oy = pass == 0 ? 48.0f : -1.0f;
     sound_set_muted(pass != 0);
     char buf[256];
     opt_save(buf, sizeof buf);
     g_auto_start = g_chimes = g_skip_tips = pass != 0;
     g_horse_cards = pass == 0;
+    g_panel_ox = g_panel_oy = 999.0f;
     sound_set_muted(pass == 0);
     for (char *line = strtok(buf, "\n"); line; line = strtok(NULL, "\n")) {
       char *eq = strchr(line, '=');
@@ -948,9 +952,11 @@ static void test_options_round_trip(void) {
     CHECK(g_auto_start == (pass == 0) && g_chimes == (pass != 0) && g_skip_tips == (pass == 0));
     CHECK(g_horse_cards == (pass != 0));
     CHECK(sound_muted() == (pass != 0));
+    CHECK(g_panel_ox == (pass == 0 ? 120.0f : -1.0f) && g_panel_oy == (pass == 0 ? 48.0f : -1.0f));
   }
   opt_load("nonsense", "1"); // unknown keys are left alone
   g_auto_start = keep[0], g_chimes = keep[1], g_skip_tips = keep[2], g_horse_cards = keep[4];
+  g_panel_ox = kpx, g_panel_oy = kpy;
   sound_set_muted(keep[3]);
 }
 

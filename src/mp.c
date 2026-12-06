@@ -187,14 +187,16 @@ void opt_load(const char *key, const char *v) {
   else if (!strcmp(key, "radar")) g_wild_radar = atoi(v) != 0;
   else if (!strcmp(key, "chimes")) g_chimes = atoi(v) != 0;
   else if (!strcmp(key, "mute")) sound_set_muted(atoi(v) != 0);
+  else if (!strcmp(key, "panelx")) g_panel_ox = (float)atof(v);
+  else if (!strcmp(key, "panely")) g_panel_oy = (float)atof(v);
 }
 
 void opt_save(char *out, size_t n) {
   snprintf(out, n,
            "autostart=%d\nchimes=%d\nmute=%d\nskiptips=%d\nhorsecards=%d\nhorsecodes=%d\nuisize=%d\nwider=%d\n"
-           "radar=%d\n",
+           "radar=%d\npanelx=%.0f\npanely=%.0f\n",
            g_auto_start ? 1 : 0, g_chimes ? 1 : 0, sound_muted() ? 1 : 0, g_skip_tips ? 1 : 0, g_horse_cards ? 1 : 0,
-           g_horse_codes ? 1 : 0, ui_size(), wm_wider(), g_wild_radar ? 1 : 0);
+           g_horse_codes ? 1 : 0, ui_size(), wm_wider(), g_wild_radar ? 1 : 0, g_panel_ox, g_panel_oy);
 }
 
 // Chimes for the start of a race: when the countdown begins, and at the start.
@@ -1282,7 +1284,7 @@ bool mp_command(const char *cmd, const char *rest) {
     }
   } else if (!strcmp(sub, "options")) { // mp options 0|1: the Options tab
     g_tab = atoi(arg) ? TAB_OPTIONS : TAB_RACE;
-  } else if (!strcmp(sub, "tab")) { // mp tab race|records|options [horses|bettors|loans|trades|mine]
+  } else if (!strcmp(sub, "tab")) { // mp tab race|records|options [subtab]
     g_tab = !strcmp(arg, "records") ? TAB_RECORDS : !strcmp(arg, "options") ? TAB_OPTIONS : TAB_RACE;
     const char *t = rest + strspn(rest, " ");
     t += strcspn(t, " ");
@@ -1292,6 +1294,9 @@ bool mp_command(const char *cmd, const char *rest) {
     static const char *subs[] = {"horses", "bettors", "loans", "trades", "mine"};
     for (int i = 0; i < 5; i++)
       if (!strcmp(t, subs[i])) g_rec_tab = i;
+    static const char *osubs[] = {"view", "racing", "ranch"};
+    for (int i = 0; i < 3; i++)
+      if (!strcmp(t, osubs[i])) g_opt_tab = i;
   } else {
     hmp_log("mp: unknown command '%s'", sub);
   }

@@ -86,6 +86,7 @@ bool plat_write_mem(uint64_t addr, const void *in, size_t n) {
 #include <dlfcn.h>
 #include <errno.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 #ifdef __APPLE__
@@ -185,6 +186,18 @@ bool plat_is_dir(const char *path) {
   return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
 }
 bool plat_copy_file(const char *from, const char *to) { return CopyFileA(from, to, FALSE) != 0; }
+typedef void *(WINAPI *ShellExecFn)(void *, const char *, const char *, const char *, const char *, int);
+bool plat_open_dir(const char *path) {
+  static ShellExecFn fn;
+  static bool tried;
+  if (!path || !*path) return false;
+  if (!tried) {
+    tried = true;
+    HMODULE m = LoadLibraryA("shell32.dll");
+    if (m) fn = (ShellExecFn)(void (*)(void))GetProcAddress(m, "ShellExecuteA");
+  }
+  return fn && (uintptr_t)fn(NULL, "open", path, NULL, NULL, 1 /* SW_SHOWNORMAL */) > 32;
+}
 #else
 #include <dirent.h>
 int plat_list_dir(const char *dir, const char *ext, char names[][64], int max) {
@@ -222,6 +235,25 @@ bool plat_copy_file(const char *from, const char *to) {
   if (ok) ok = rename(tmp, to) == 0;
   if (!ok) unlink(tmp);
   return ok;
+}
+bool plat_open_dir(const char *path) {
+  if (!path || !*path) return false;
+  pid_t p = fork();
+  if (p < 0) return false;
+  if (p == 0) {
+    pid_t p2 = fork();
+    if (p2 == 0) {
+#ifdef __APPLE__
+      execl("/usr/bin/open", "open", path, (char *)NULL);
+#else
+      execlp("xdg-open", "xdg-open", path, (char *)NULL);
+#endif
+      _exit(127);
+    }
+    _exit(0);
+  }
+  waitpid(p, NULL, 0);
+  return true;
 }
 #endif
 

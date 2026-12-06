@@ -262,6 +262,14 @@ void map_panel_at(float right_px) {
 
 static SDL_FRect g_lab[MAX_REMOTE]; // labels drawn this frame, so the next go above
 static int g_nlab;
+static uint64_t g_lab_frame;
+
+int map_edge_boxes(SDL_FRect *out, int max) {
+  if (g_lab_frame != hmp_frame() || !out || max <= 0) return 0;
+  int n = g_nlab < max ? g_nlab : max;
+  memcpy(out, g_lab, sizeof out[0] * (size_t)n);
+  return n;
+}
 
 // A label: a paper box with the name (and a swatch of the player's colour) and what
 // they are doing under it. (cx, bottom) in output px.
@@ -280,7 +288,7 @@ static void label(SDL_Renderer *r, float cx, float bottom, const char *name, con
   if (y < 2) y = 2;
   if (y + hgt > (float)oh - 2) y = (float)oh - 2 - hgt;
   // a label at the window's edge stays clear of the open panel (it starts 15.5% down)
-  if (edge && g_panel_at + 2 >= hmp_frame() && x < g_panel_px + 4 && y + hgt > (float)oh * 0.155f)
+  if (edge && g_panel_px > 0 && g_panel_at + 2 >= hmp_frame() && x < g_panel_px + 4 && y + hgt > (float)oh * 0.155f)
     x = g_panel_px + 4;
   // over another player's label (trucks parked together): go above it, or below it
   // when there is no room above
@@ -351,6 +359,7 @@ void map_end_frame(SDL_Renderer *r) {
   int w = 0, h = 0;
   SDL_GetCurrentRenderOutputSize(r, &w, &h);
   g_nlab = 0;
+  g_lab_frame = hmp_frame();
   for (int i = 0; i < MAX_REMOTE; i++) {
     const Remote *p = &g_rem[i];
     Look L;

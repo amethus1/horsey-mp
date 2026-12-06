@@ -250,6 +250,9 @@ static void test_ranches(void) {
   CHECK(file_has(path, want));
   CHECK(profile_restore_next(NULL));
   CHECK(profile_restore_waiting()[0] == 0);
+  char bdir[1100];
+  CHECK(profile_backups_dir(bdir, sizeof bdir));
+  CHECK(plat_is_dir(bdir));
 }
 
 // PK_SHARE's body: a horse's name and the game's save of it, checked on the way in.

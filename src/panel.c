@@ -23,9 +23,12 @@ float g_cam = 39;
 bool g_lineup;          // the line-up view is open (before a race)
 uint32_t g_hide_race;   // the player left this race's view for their own game
 static int g_sel_step;  // arrow keys: the card goes to the next (+1) or last (-1) horse
-static bool g_mouse_down; // the left button is held (dragging the scroll bar)
+static bool g_mouse_down; // the left button is held (dragging the scroll bar or panel)
 static bool g_scroll_drag;
 static float g_scroll_grab; // where on the thumb it was taken (UI units)
+float g_panel_ox = -1, g_panel_oy = -1; // dragged panel position (UI units; <0 default)
+static bool g_panel_drag;
+static float g_panel_gx, g_panel_gy; // grab offset inside the title bar (UI units)
 static int64_t g_copied_ms; // a Copy button says "Copied!" for a moment
 static const char *g_copied_what;
 bool g_sel;             // a horse is picked for its inspect card
@@ -33,6 +36,7 @@ uint32_t g_sel_id;
 int g_sel_h;
 int g_tab;              // the panel's tab: TAB_RACE, TAB_RECORDS, TAB_OPTIONS
 int g_rec_tab;          // Records: 0 horses, 1 bettors, 2 loans, 3 trades, 4 my horses
+int g_opt_tab;          // Options: 0 View, 1 Racing, 2 Ranch
 static float g_scroll, g_scroll_max; // the tab's content, scrolled (UI units)
 float g_mouse_x = -1, g_mouse_y = -1; // output px
 
@@ -1141,18 +1145,47 @@ static bool copy_button(float x, float y, const char *what, bool enabled) {
   return hit;
 }
 
+// Header bar action buttons, right-aligned (online and offline).
+static void header_buttons(float x, float y, float w, bool online) {
+  float rx = x + w;
+  float hw = ui_text_w(8, "Hide") + 10;
+  rx -= hw;
+  if (ui_button(rx, y + 3, hw, 12, "Hide", false, true)) {
+    if (online) g_panel = false;
+    else g_off_panel = false;
+  }
+  if (ui_hover(rx, y + 3, hw, 12)) ui_tooltip("Hide the panel (Tab).");
+  if (online) {
+    float cw = ui_text_w(8, "Chat") + 10;
+    rx -= cw + 4;
+    if (ui_button(rx, y + 3, cw, 12, "Chat", false, in_session())) chat_open();
+    if (ui_hover(rx, y + 3, cw, 12)) ui_tooltip("Open chat (T).");
+  }
+  const char *snd = sound_muted() ? "Muted" : "Sound";
+  float sw = ui_text_w(8, "Muted") + 10;
+  rx -= sw + 4;
+  if (ui_button(rx, y + 3, sw, 12, snd, sound_muted(), true)) sound_set_muted(!sound_muted());
+  if (ui_hover(rx, y + 3, sw, 12))
+    ui_tooltip(sound_muted() ? "The game is muted. Click for sound." : "Click to mute the game (and the chimes).");
+  float mw = ui_text_w(8, "Map") + 10;
+  rx -= mw + 4;
+  if (ui_button(rx, y + 3, mw, 12, "Map", wm_open(), wm_available())) wm_toggle();
+  if (ui_hover(rx, y + 3, mw, 12))
+    ui_tooltip(wm_available() ? "World map (M): places, wild animals and friends. Click a place to travel, right-click for a waypoint."
+                              : "The world map is not known in this game build.");
+  float qw = 14;
+  rx -= qw + 4;
+  ui_button(rx, y + 3, qw, 12, "?", false, true);
+  if (ui_hover(rx, y + 3, qw, 12))
+    ui_tooltip("Shortcuts: Tab panel, M world map, T chat, B over a horse for foal preview, Wheel zooms map, Esc close. Drag this bar to move the panel.");
+}
+
 // The top of the panel, the same on every tab: title, me and my money, how others
 // join, what to do now, the tabs. Returns where the tab's content starts.
 static float panel_top(float x0, float y0, float pw) {
   float x = x0 + 8, w = pw - 16, y = y0;
   ui_text_shadow(x, y + 5, 10, rgb(255, 255, 255), "HORSEY MP");
-  float hw = ui_text_w(8, "Hide (Tab)") + 10, cw0 = ui_text_w(8, "Chat (T)") + 10;
-  if (ui_button(x + w - hw - cw0 - 4, y + 3, cw0, 12, "Chat (T)", false, in_session())) chat_open();
-  if (ui_button(x + w - hw, y + 3, hw, 12, "Hide (Tab)", false, true)) g_panel = false;
-  const char *snd = sound_muted() ? "Muted" : "Sound";
-  float sw = ui_text_w(8, "Muted") + 10, sx = x + w - hw - cw0 - sw - 8;
-  if (ui_button(sx, y + 3, sw, 12, snd, sound_muted(), true)) sound_set_muted(!sound_muted());
-  if (ui_hover(sx, y + 3, sw, 12)) ui_tooltip(sound_muted() ? "The game is muted. Click for sound." : "Click to mute the game (and the chimes).");
+  header_buttons(x, y, w, true);
   y += 23;
   char money[24] = "";
   if (g_me.money >= 0) snprintf(money, sizeof money, "$%d", g_me.money);
@@ -1692,6 +1725,36 @@ static void add_file(const char *file) {
   add_horse(text, file);
 }
 
+// Cached tooltip preview for a .horse file (reads once per hovered filename).
+static const char *file_preview(const char *file) {
+  static char s_file[64], s_tip[240];
+  if (!strcmp(s_file, file)) return s_tip;
+  snprintf(s_file, sizeof s_file, "%s", file);
+  char dir[1100], path[1200], text[HORSE_CODE_MAX * 2] = "";
+  horses_dir(dir, sizeof dir);
+  snprintf(path, sizeof path, "%s/%s", dir, file);
+  FILE *f = fopen(path, "rb");
+  size_t got = f ? fread(text, 1, sizeof text - 1, f) : 0;
+  if (f) fclose(f);
+  text[got] = 0;
+  uint8_t g[HORSE_GAME_MAX];
+  char name[16], why[96];
+  int len = horse_decode(text, name, g, (int)sizeof g, why, sizeof why);
+  if (!len) {
+    snprintf(s_tip, sizeof s_tip, "%s: %s", file, why);
+    return s_tip;
+  }
+  uint8_t a[GENES_N], b[GENES_N], card[CARD_GENES];
+  char gl[140] = "";
+  horse_genes(g, a, b);
+  genes_card(a, b, card);
+  genes_line(card, gl, sizeof gl);
+  snprintf(s_tip, sizeof s_tip, gl[0] ? "%s (%s). Genes: %s. Click Add to put it in your trailer."
+                                      : "%s (%s). Click Add to put it in your trailer.",
+           name, file, gl);
+  return s_tip;
+}
+
 // Share, Paste and the files, under the Mine list.
 static float code_rows(float x, float y, float w) {
   float bw = (w - 8) / 3;
@@ -1718,13 +1781,21 @@ static float code_rows(float x, float y, float w) {
   }
   y += 17;
   if (!g_files_open) return y;
-  if (!g_nfiles) {
-    ui_text_fit(x, y, 8, C_DIM, w, "No .horse files yet. Share a horse, or put one in the horses folder.");
-    return y + 12;
+  float ow = ui_text_w(8, "Open folder") + 10;
+  ui_text_fit(x, y + 2, 8, C_DIM, w - ow - 4, g_nfiles ? "Saved .horse files:" : "No .horse files yet.");
+  if (ui_button(x + w - ow, y, ow, 12, "Open folder", false, true)) {
+    char dir[1100];
+    horses_dir(dir, sizeof dir);
+    if (!plat_open_dir(dir)) toast(2, "Could not open %s", dir);
   }
+  if (ui_hover(x + w - ow, y, ow, 12)) ui_tooltip("Open your horses folder to drop in or share .horse files.");
+  y += 15;
   for (int i = 0; i < g_nfiles; i++) {
     row_bg(x, y, w, i, false);
-    ui_text_fit(x, y, 8, C_INK, w - 48, "%.*s", (int)(strlen(g_files[i]) - 6), g_files[i]);
+    int base_len = (int)strlen(g_files[i]) - 6;
+    if (base_len < 0) base_len = 0;
+    ui_text_fit(x, y, 8, C_INK, w - 48, "%.*s", base_len, g_files[i]);
+    if (ui_hover(x, y - 2, w - 44, 12)) ui_tooltip("%s", file_preview(g_files[i]));
     if (ui_button(x + w - 40, y - 2, 40, 12, "Add", false, true)) add_file(g_files[i]);
     y += 12;
   }
@@ -1736,16 +1807,44 @@ typedef struct {
   RosterAnimal r;
   char place[24];
   char genes[120];
-  int best; // frames, -1 none
+  float speed; // 0 if unknown
+  int best;    // frames, -1 none
 } RosterRow;
 static RosterRow g_roster[64];
 static int g_nroster, g_roster_more, g_roster_theirs;
+static int g_roster_sort;  // 0 Where (default), 1 Horse, 2 Age left, 3 Speed, 4 Best
+static bool g_roster_desc;
+
+static int roster_tie(const RosterRow *x, const RosterRow *y) {
+  if ((x->r.place < 0) != (y->r.place < 0)) return x->r.place < 0 ? -1 : 1; // the trailer first
+  int c = strcmp(x->place, y->place);
+  return c ? c : strcasecmp(x->r.a.name, y->r.a.name);
+}
 
 static int roster_cmp(const void *a, const void *b) {
   const RosterRow *x = a, *y = b;
-  if ((x->r.place < 0) != (y->r.place < 0)) return x->r.place < 0 ? -1 : 1; // the trailer first
-  int c = strcmp(x->place, y->place);
-  return c ? c : strcmp(x->r.a.name, y->r.a.name);
+  int d = 0;
+  if (g_roster_sort == 0) {
+    if ((x->r.place < 0) != (y->r.place < 0)) d = x->r.place < 0 ? -1 : 1;
+    else d = strcmp(x->place, y->place);
+  } else if (g_roster_sort == 1) {
+    d = strcasecmp(x->r.a.name, y->r.a.name);
+  } else if (g_roster_sort == 2) { // days left (unknown always last)
+    bool xk = x->r.a.age != 255 && x->r.a.max_age != 255;
+    bool yk = y->r.a.age != 255 && y->r.a.max_age != 255;
+    if (xk != yk) return xk ? -1 : 1;
+    if (xk) d = (x->r.a.max_age - x->r.a.age) - (y->r.a.max_age - y->r.a.age);
+  } else if (g_roster_sort == 3) { // speed (unknown always last)
+    bool xk = x->speed > 0, yk = y->speed > 0;
+    if (xk != yk) return xk ? -1 : 1;
+    if (xk && x->speed != y->speed) d = x->speed < y->speed ? -1 : 1;
+  } else if (g_roster_sort == 4) { // best time (unknown always last)
+    bool xk = x->best >= 0, yk = y->best >= 0;
+    if (xk != yk) return xk ? -1 : 1;
+    if (xk) d = x->best - y->best;
+  }
+  if (d) return g_roster_desc ? -d : d;
+  return roster_tie(x, y);
 }
 
 static void roster_read(void) {
@@ -1771,6 +1870,7 @@ static void roster_read(void) {
     else if (!game_scene_name(all[i].place, w->place, sizeof w->place))
       snprintf(w->place, sizeof w->place, "Place %d", all[i].place);
     genes_line(all[i].a.genes, w->genes, sizeof w->genes);
+    w->speed = !strncmp(w->genes, "Speed x", 7) ? (float)atof(w->genes + 7) : 0;
     w->best = -1;
     for (int k = 0; k < g_nrec; k++)
       if (!strcmp(g_rec[k].name, all[i].a.name) && !strcmp(g_rec[k].owner, g_me.name) && g_rec[k].best >= 0 &&
@@ -1780,16 +1880,27 @@ static void roster_read(void) {
   qsort(g_roster, (size_t)g_nroster, sizeof g_roster[0], roster_cmp);
 }
 
+static void roster_hdr(float x, float y, float cw, const char *label, int col, bool def_desc, Rgba hc) {
+  bool on = g_roster_sort == col, hov = ui_hover(x, y - 1, cw, 10);
+  if (ui_area(x, y - 1, cw, 10)) {
+    if (g_roster_sort == col) g_roster_desc = !g_roster_desc;
+    else g_roster_sort = col, g_roster_desc = def_desc;
+    qsort(g_roster, (size_t)g_nroster, sizeof g_roster[0], roster_cmp);
+  }
+  if (hov) ui_tooltip("Click to sort by %s.", label);
+  ui_text_fit(x, y, 8, on || hov ? C_BLUE : hc, cw, on ? "%s %c" : "%s", label, g_roster_desc ? 'v' : '^');
+}
+
 static float roster_rows(float x, float y, float w, Rgba hc) {
   roster_read();
   // sharing: Chat and Copy on the right, the speed where the age was (the age by the mouse)
   bool share = g_sharing && g_horse_codes;
-  float sx = share ? x + 160 : x + 196;
-  ui_text(x, y, 8, hc, "Horse");
-  ui_text(x + 84, y, 8, hc, "Where");
-  if (!share) ui_text(x + 160, y, 8, hc, "Age");
-  ui_text(sx, y, 8, hc, "Speed");
-  if (!share) ui_text(x + 244, y, 8, hc, "Best");
+  float sx = share ? x + 158 : x + 196;
+  roster_hdr(x, y, 82, "Horse", 1, false, hc);
+  roster_hdr(x + 84, y, 72, "Where", 0, false, hc);
+  if (!share) roster_hdr(x + 158, y, 36, "Age", 2, false, hc);
+  roster_hdr(sx, y, 44, "Speed", 3, true, hc);
+  if (!share) roster_hdr(x + 242, y, w - 242, "Best", 4, false, hc);
   y += 11;
   if (!g_nroster) {
     ui_text_fit(x, y, 8, C_DIM, w, "No horses in your trailer or left in a place.");
@@ -1803,9 +1914,9 @@ static float roster_rows(float x, float y, float w, Rgba hc) {
     ui_text_fit(x, y, 8, C_INK, 80, "%s", a->name);
     ui_text_fit(x + 84, y, 8, r->r.place < 0 ? C_BLUE : C_DIM, 72, "%s", r->place);
     if (share) {
-    } else if (a->age == 255) ui_text(x + 160, y, 8, C_DIM, "-");
-    else if (a->max_age == 255) ui_text(x + 160, y, 8, C_INK, "%d", a->age);
-    else ui_text(x + 160, y, 8, left <= 2 ? C_RED : C_INK, "%d/%d", a->age, a->max_age);
+    } else if (a->age == 255) ui_text(x + 158, y, 8, C_DIM, "-");
+    else if (a->max_age == 255) ui_text(x + 158, y, 8, C_INK, "%d", a->age);
+    else ui_text(x + 158, y, 8, left <= 2 ? C_RED : C_INK, "%d/%d", a->age, a->max_age);
     // "Speed x1.33, Long legs": the speed in its column, the rest by the mouse
     if (!strncmp(r->genes, "Speed x", 7)) ui_text_fit(sx, y, 8, C_INK, 44, "x%.4s", r->genes + 7);
     else ui_text(sx, y, 8, C_DIM, "-");
@@ -1820,9 +1931,9 @@ static float roster_rows(float x, float y, float w, Rgba hc) {
                    a->name);
       if (copy_button(x + w - copy_w(), y - 2, what, true)) share_horse(a->key, what);
     } else if (r->best >= 0) {
-      ui_text(x + 244, y, 8, C_INK, "%.2fs", r->best / 60.0);
+      ui_text_fit(x + 242, y, 8, C_INK, w - 242, "%.2fs", r->best / 60.0);
     } else {
-      ui_text(x + 244, y, 8, C_DIM, "-");
+      ui_text(x + 242, y, 8, C_DIM, "-");
     }
     if (ui_hover(x, y - 2, share ? w - share_w - 2 : w, 12)) {
       char age[48] = "age not known";
@@ -1957,13 +2068,19 @@ static float panel_records(float x, float y, float w) {
     }
   }
   y += 4;
-  ui_text_fit(x, y, 8, hc, w, "Saved in records.txt and trades.txt.");
+  static const char *const k_foot[5] = {
+      "Saved in records.txt.",
+      "Saved in records.txt.",
+      "Saved in loans.dat.",
+      "Saved in trades.txt.",
+      "Live from your game. Click a header to sort.",
+  };
+  ui_text_fit(x, y, 8, hc, w, "%s", k_foot[g_rec_tab >= 0 && g_rec_tab < 5 ? g_rec_tab : 0]);
   return y + 10;
 }
 
 // ---------------------------------------------------------------- ranches
 
-static bool g_ranch_open;
 static Field g_ranch_field = {.max = PROFILE_NAME - 1};
 
 static void ranch_new(bool copy_this) {
@@ -1979,208 +2096,249 @@ static void ranch_new(bool copy_this) {
   g_ranch_field.s[0] = 0;
 }
 
-// Ranches (save profiles) and backups of this one (profile.h): open under Options.
+static bool ranch_pending(void) {
+  return profile_ready() && (strcmp(profile_next(), profile_now()) != 0 || profile_restore_waiting()[0] != 0);
+}
+
+// Ranches (save profiles) and backups of this one (profile.h): shown under Options > Ranch.
 static float ranch_rows(float x, float y, float w) {
   bool ready = profile_ready();
-  ui_text(x, y + 2, 8, C_DIM, "Ranch");
-  char lab[40];
-  snprintf(lab, sizeof lab, "%s%s", profile_now(), g_ranch_open ? "" : "  >");
-  if (ui_button(x + 92, y, 150, 13, lab, g_ranch_open, ready)) g_ranch_open = !g_ranch_open;
-  if (ui_hover(x + 92, y, 150, 13))
-    ui_tooltip(ready ? "Your ranches (each its own save), and the backups of this one."
-                     : "Ranches need the Horsey MP launcher (it gives each copy its save folder).");
-  y += 18;
-  if (!g_ranch_open || !ready) return y;
-  float bx = x + 8, bw = w - 8;
+  if (!ready) {
+    ui_text_fit(x, y, 8, C_DIM, w, "Ranches need the Horsey MP launcher.");
+    return y + 14;
+  }
+  const char *waiting = profile_restore_waiting();
+  bool switching = strcmp(profile_next(), profile_now()) != 0;
+  if (switching || waiting[0]) {
+    ui_rect(x - 2, y - 2, w + 4, 17, (Rgba){255, 240, 200, 255});
+    ui_frame(x - 2, y - 2, w + 4, 17, 1, C_AMBER);
+    char msg[96];
+    if (switching && waiting[0]) snprintf(msg, sizeof msg, "Next start: %s + restore", profile_next());
+    else if (switching) snprintf(msg, sizeof msg, "Next start: switch to %s", profile_next());
+    else snprintf(msg, sizeof msg, "Next start: restore backup");
+    ui_text_fit(x + 2, y + 2, 8, C_INK, w - 74, "%s", msg);
+    if (ui_button_style(x + w - 68, y, 68, 13, "Quit game", BTN_PRIMARY, false, true)) hmp_quit_game();
+    if (ui_hover(x + w - 68, y, 68, 13))
+      ui_tooltip("Closes the game cleanly (it saves). Start it again to apply.");
+    y += 20;
+  }
   char names[PROFILE_MAX][PROFILE_NAME];
   int n = profile_list(names, PROFILE_MAX);
   for (int i = 0; i < n; i++) {
     bool now = !strcmp(names[i], profile_now()), next = !strcmp(names[i], profile_next());
-    row_bg(bx, y, bw, i, now);
-    ui_text_fit(bx, y, 8, now ? C_BLUE : C_INK, bw - 90, "%s%s", names[i], now ? "  (playing)" : "");
-    if (next && !now) ui_text(bx + bw - ui_text_w(8, "next start") - 2, y, 8, C_TEAL, "next start");
-    else if (!next && ui_button(bx + bw - 70, y - 2, 70, 12, "Play next", false, true)) {
+    row_bg(x, y, w, i, now);
+    ui_text_fit(x, y, 8, now ? C_BLUE : C_INK, w - 90, "%s%s", names[i], now ? "  (playing)" : "");
+    if (next && !now) ui_text(x + w - ui_text_w(8, "next start") - 2, y, 8, C_TEAL, "next start");
+    else if (!next && ui_button(x + w - 70, y - 2, 70, 12, "Play next", false, true)) {
       if (profile_set_next(names[i])) toast(1, "%s is played from the next start", names[i]);
       else toast(2, "Could not pick %s", names[i]);
     }
     y += 12;
   }
   y += 3;
-  field_draw(bx, y, bw - 100, &g_ranch_field, "a new ranch's name");
-  if (ui_button(bx + bw - 96, y, 46, 13, "Copy", false, g_ranch_field.s[0])) ranch_new(true);
-  if (ui_hover(bx + bw - 96, y, 46, 13))
+  field_draw(x, y, w - 100, &g_ranch_field, "a new ranch's name");
+  if (ui_button(x + w - 96, y, 46, 13, "Copy", false, g_ranch_field.s[0])) ranch_new(true);
+  if (ui_hover(x + w - 96, y, 46, 13))
     ui_tooltip("A new ranch that starts as a copy of %s (as the game last saved it).", profile_now());
-  if (ui_button(bx + bw - 46, y, 46, 13, "New", false, g_ranch_field.s[0])) ranch_new(false);
-  if (ui_hover(bx + bw - 46, y, 46, 13)) ui_tooltip("A new ranch from scratch: the game starts a new save there.");
+  if (ui_button(x + w - 46, y, 46, 13, "New", false, g_ranch_field.s[0])) ranch_new(false);
+  if (ui_hover(x + w - 46, y, 46, 13)) ui_tooltip("A new ranch from scratch: the game starts a new save there.");
   y += 18;
   char files[BACKUPS_KEEP + 3][64];
   int nb = profile_backups(files, BACKUPS_KEEP + 3);
-  ui_text_fit(bx, y, 8, rgb(150, 145, 135), bw, nb ? "Backups of %s (one at each start):" : "No backups of %s yet.",
+  float ow = ui_text_w(8, "Open folder") + 10;
+  ui_text_fit(x, y + 2, 8, rgb(150, 145, 135), w - ow - 4, nb ? "Backups of %s:" : "No backups of %s yet.",
               profile_now());
-  y += 11;
-  const char *waiting = profile_restore_waiting();
+  if (ui_button(x + w - ow, y, ow, 12, "Open folder", false, true)) {
+    char dir[1100];
+    if (!profile_backups_dir(dir, sizeof dir) || !plat_open_dir(dir)) toast(2, "Could not open backups folder");
+  }
+  if (ui_hover(x + w - ow, y, ow, 12)) ui_tooltip("Open this ranch's backups folder.");
+  y += 15;
   for (int i = 0; i < nb; i++) {
     char when[32];
     profile_backup_label(files[i], when, sizeof when);
     bool chosen = !strcmp(files[i], waiting);
-    row_bg(bx, y, bw, i, chosen);
-    ui_text(bx, y, 8, C_INK, "%s", when);
+    row_bg(x, y, w, i, chosen);
+    ui_text(x, y, 8, C_INK, "%s", when);
     if (chosen) {
-      if (ui_button(bx + bw - 70, y - 2, 70, 12, "Undo", false, true)) profile_restore_next(NULL);
-    } else if (ui_button(bx + bw - 70, y - 2, 70, 12, "Go back", false, true)) {
+      if (ui_button(x + w - 70, y - 2, 70, 12, "Undo", false, true)) profile_restore_next(NULL);
+    } else if (ui_button(x + w - 70, y - 2, 70, 12, "Go back", false, true)) {
       if (profile_restore_next(files[i])) toast(1, "%s goes back to %s at the next start", profile_now(), when);
       else toast(2, "Could not note that");
     }
-    if (ui_hover(bx, y - 2, bw - 74, 12))
+    if (ui_hover(x, y - 2, w - 74, 12))
       ui_tooltip("%s as it was at %s. Go back: at the next start this backup replaces the save (which is "
                  "backed up first, so you can come back).", profile_now(), when);
     y += 12;
   }
-  if (strcmp(profile_next(), profile_now()) || waiting[0]) {
-    y += 3;
-    ui_text_fit(bx, y + 2, 8, C_AMBER, bw - 70, "When the game starts again.");
-    if (ui_button(bx + bw - 70, y, 70, 13, "Quit game", false, true)) hmp_quit_game();
-    if (ui_hover(bx + bw - 70, y, 70, 13))
-      ui_tooltip("Closes the game as its window's close button does (it saves). Start it again to switch.");
-    y += 16;
-  }
   return y + 4;
 }
 
-// Options: horse care, the Paddock entry, a test lane.
+// Options, split into View, Racing, and Ranch sub-tabs so each stays compact.
 static float panel_options(float x, float y, float w) {
-  const LocalRace *L = race_local();
-  bool lobby = g_st.phase == PH_LOBBY;
-  int care = race_care();
-  ui_text(x, y + 2, 8, C_DIM, "Keep horses");
-  static const char *lab[3] = {"fed", "rested", "young"};
-  static const char *tip[3] = {"Feed your racers before a race (from your feed).",
-                               "Rest tired racers before a race.",
-                               "Keep racers young (the game's age limit)."};
-  static const float bw[3] = {40, 56, 52};
-  float bx = x + 92;
-  for (int i = 0; i < 3; i++) {
-    if (ui_button(bx, y, bw[i], 13, lab[i], care & (1 << i), true)) race_set_care(care ^ (1 << i));
-    if (ui_hover(bx, y, bw[i], 13)) ui_tooltip("%s", tip[i]);
-    bx += bw[i] + 4;
-  }
-  y += 16;
-  // once, now: the game's own ageing and sleep go on as usual otherwise
-  float fw = ui_text_w(8, "Feed & rest now") + 12;
-  if (ui_button(x + 92, y, fw, 13, "Feed & rest now", false, true)) {
-    int k = race_care_now(CARE_FOOD | CARE_REST);
-    toast(1, k ? "Fed and rested %d horse%s" : "No hungry or tired horse here or in the trailer", k, k == 1 ? "" : "s");
-  }
-  if (ui_hover(x + 92, y, fw, 13))
-    ui_tooltip("Feeds and rests the horses in your trailer and in this place, once. Unlike the switches above, "
-               "horses can still get tired (and sleep) later.");
-  y += 18;
-  static bool relay_editing;
-  ui_text(x, y + 3, 8, C_DIM, "Relay");
-  if (setting_field(&g_relay_field, &relay_editing, g_relay_str) && strcmp(g_relay_field.s, g_relay_str)) {
-    snprintf(g_relay_str, sizeof g_relay_str, "%s", g_relay_field.s);
-    cfg_save();
-    toast(1, g_relay_str[0] ? "Relay set: %s" : "No relay%s", g_relay_str);
-  }
-  field_draw(x + 92, y, w - 92, &g_relay_field, "none (host:47900)");
-  if (ui_hover(x + 92, y, w - 92, 14))
-    ui_tooltip("A relay server lets friends join over the internet with a room code. It is used from the next game you host or join.");
-  y += 18;
-  ui_text(x, y + 2, 8, C_DIM, "Chimes");
-  if (ui_button(x + 92, y, 150, 13, g_chimes ? "on" : "off", g_chimes, true)) {
-    g_chimes = !g_chimes;
-    if (g_chimes) sound_chime(CHIME_READY);
-  }
-  if (ui_hover(x + 92, y, 150, 13))
-    ui_tooltip("A soft chime when a race counts down and starts, when someone asks to trade, and for chat. "
-               "Sound (top of the panel) mutes everything.");
-  y += 18;
-  ui_text(x, y + 2, 8, C_DIM, "Horse cards");
-  if (ui_button(x + 92, y, 150, 13, g_horse_cards ? "on hover" : "off", g_horse_cards, true))
-    g_horse_cards = !g_horse_cards;
-  if (ui_hover(x + 92, y, 150, 13))
-    ui_tooltip("On hover: the mouse over a horse (ranch, Paddock, trailer, track) shows its age, hunger and genes. "
-               "Press B over one to pick it as a parent: the others then show what a foal of the two might get.");
-  y += 18;
-  ui_text(x, y + 2, 8, C_DIM, "Bookie's tips");
-  if (ui_button(x + 92, y, 150, 13, g_skip_tips ? "skip them" : "let him talk", g_skip_tips, true))
-    g_skip_tips = !g_skip_tips;
-  if (ui_hover(x + 92, y, 150, 13))
-    ui_tooltip("Skip them: once you pick a bet at the race track, the mod clicks through what the bookie "
-               "says, so Race! shows at once.");
-  y += 18;
-  ui_text(x, y + 2, 8, C_DIM, "Horse codes");
-  if (ui_button(x + 92, y, 150, 13, g_horse_codes ? "share and add" : "off", g_horse_codes, true))
-    g_horse_codes = !g_horse_codes;
-  if (ui_hover(x + 92, y, 150, 13))
-    ui_tooltip("Share and add: Records > Mine can copy a horse as a code (and a .horse file) and add horses "
-               "from codes others share. Off: no codes, no files.");
-  y += 18;
-  ui_text(x, y + 2, 8, C_DIM, "Panel size");
-  static const char *const k_size[4] = {"Auto", "1x", "2x", "3x"};
-  for (int i = 0; i < 4; i++) {
-    if (ui_button(x + 92 + 38.0f * (float)i, y, 34, 13, k_size[i], ui_size() == i, true)) ui_set_size(i);
-    if (ui_hover(x + 92 + 38.0f * (float)i, y, 34, 13))
-      ui_tooltip(i ? "The mod's panel, cards and boxes at %dx (smaller if the window is too low for it)."
-                   : "By the window's height: 1x below 700 pixels, 2x, 3x from 1400.",
-                 i);
-  }
-  y += 18;
-  ui_text(x, y + 2, 8, C_DIM, "Map view");
-  static const char *const k_wide[3] = {"normal", "1.5x", "2x wider"};
-  for (int i = 0; i < 3; i++) {
-    float bx = x + 92 + 51.0f * (float)i;
-    if (ui_button(bx, y, 47, 13, k_wide[i], wm_wider() == i, true)) wm_set_wider(i);
-    if (ui_hover(bx, y, 47, 13))
-      ui_tooltip("How much of the world the map shows (the wheel over the map changes it too). "
-                 "M opens the world map.");
-  }
-  y += 18;
-  ui_text(x, y + 2, 8, C_DIM, "Wild radar");
-  if (ui_button(x + 92, y, 150, 13, g_wild_radar ? "rare ones" : "off", g_wild_radar, true))
-    g_wild_radar = !g_wild_radar;
-  if (ui_hover(x + 92, y, 150, 13))
-    ui_tooltip("Rare ones: wild animals that are not horses, and wild horses with an unusual gene, get a ring "
-               "on the map (an arrow when near), and a gold dot on the world map (M). The mouse over any wild "
-               "animal shows its card.");
-  y += 18;
-  y = ranch_rows(x, y, w);
-  if (g_mode == MODE_OFF) {
-    ui_text_fit(x, y, 8, rgb(150, 145, 135), w, "Tab hides the panel. Esc closes boxes. M: the world map.");
-    return y + 10;
-  }
-  ui_text(x, y + 2, 8, C_DIM, "Enter horses");
-  if (ui_button(x + 92, y, 150, 13, g_auto_enter ? "the mod does it" : "I do it myself", g_auto_enter, true))
-    g_auto_enter = !g_auto_enter;
-  if (ui_hover(x + 92, y, 150, 13))
-    ui_tooltip(g_auto_enter ? "The mod takes your horse to the Paddock at the race track (paying the $25 entry) and "
-                              "puts your horses on the Old track's start line. Click: you do it yourself."
-                            : "You put your horses in the race yourself. Click: the mod does it for you, at both tracks.");
-  y += 18;
-  if (g_mode == MODE_HOST) {
-    ui_text(x, y + 2, 8, C_DIM, "Start races");
-    if (ui_button(x + 92, y, 150, 13, g_auto_start ? "when all are ready" : "when I press Start", g_auto_start, true))
-      g_auto_start = !g_auto_start;
-    if (ui_hover(x + 92, y, 150, 13))
-      ui_tooltip("When all are ready: once every racer is ready the race starts by itself %d seconds later "
-                 "(time to bet). Anyone not ready any more stops it.", AUTO_START_MS / 1000);
-    y += 18;
-  }
-  if (g_me.racer) { // no horse of my own: race the game's horse in a lane (tests)
-    ui_text(x, y + 2, 8, C_DIM, "Test: lane");
-    int lanes = L->on_track && L->lanes > 0 ? L->lanes : 4;
-    for (int i = 0; i < lanes && i < 6; i++) {
-      char l[4];
-      snprintf(l, sizeof l, "%d", i + 1);
-      bool on = g_lane_manual && g_manual_lane == i;
-      if (ui_button(x + 92 + 20.0f * (float)i, y, 16, 13, l, on, lobby)) {
-        g_lane_manual = !on;
-        g_manual_lane = i;
-      }
+  bool pend = ranch_pending();
+  const char *sub[3] = {"View", "Racing", pend ? "Ranch *" : "Ranch"};
+  float sw = (w - 8) / 3;
+  for (int i = 0; i < 3; i++)
+    if (ui_button_style(x + (sw + 4) * (float)i, y, sw, 13, sub[i], BTN_TAB, g_opt_tab == i, true) && g_opt_tab != i) {
+      g_opt_tab = i;
+      g_scroll = 0;
+    }
+  y += 19;
+  float bw = w - 92;
+  if (g_opt_tab == 0) {
+    ui_text(x, y + 2, 8, C_DIM, "Panel size");
+    static const char *const k_size[4] = {"Auto", "1x", "2x", "3x"};
+    for (int i = 0; i < 4; i++) {
+      if (ui_button(x + 92 + 38.0f * (float)i, y, 34, 13, k_size[i], ui_size() == i, true)) ui_set_size(i);
+      if (ui_hover(x + 92 + 38.0f * (float)i, y, 34, 13))
+        ui_tooltip(i ? "The mod's panel, cards and boxes at %dx (smaller if the window is too low for it)."
+                     : "By the window's height: 1x below 700 pixels, 2x, 3x from 1400.",
+                   i);
     }
     y += 18;
+    ui_text(x, y + 2, 8, C_DIM, "Map view");
+    static const char *const k_wide[3] = {"normal", "1.5x", "2x wider"};
+    for (int i = 0; i < 3; i++) {
+      float bx = x + 92 + 51.0f * (float)i;
+      if (ui_button(bx, y, 47, 13, k_wide[i], wm_wider() == i, true)) wm_set_wider(i);
+      if (ui_hover(bx, y, 47, 13))
+        ui_tooltip("How much of the world the map shows (the wheel over the map changes it too). "
+                   "M opens the world map.");
+    }
+    y += 18;
+    ui_text(x, y + 2, 8, C_DIM, "Wild radar");
+    if (ui_button(x + 92, y, 150, 13, g_wild_radar ? "rare ones" : "off", g_wild_radar, true))
+      g_wild_radar = !g_wild_radar;
+    if (ui_hover(x + 92, y, 150, 13))
+      ui_tooltip("Rare ones: wild animals that are not horses, and wild horses with an unusual gene, get a ring "
+                 "on the map (an arrow when near), and a gold dot on the world map (M). The mouse over any wild "
+                 "animal shows its card.");
+    y += 18;
+    ui_text(x, y + 2, 8, C_DIM, "Horse cards");
+    if (ui_button(x + 92, y, 150, 13, g_horse_cards ? "on hover" : "off", g_horse_cards, true))
+      g_horse_cards = !g_horse_cards;
+    if (ui_hover(x + 92, y, 150, 13))
+      ui_tooltip("On hover: the mouse over a horse (ranch, Paddock, trailer, track) shows its age, hunger and genes. "
+                 "Press B over one to pick it as a parent: the others then show what a foal of the two might get.");
+    y += 18;
+    ui_text(x, y + 2, 8, C_DIM, "Chimes");
+    if (ui_button(x + 92, y, 150, 13, g_chimes ? "on" : "off", g_chimes, true)) {
+      g_chimes = !g_chimes;
+      if (g_chimes) sound_chime(CHIME_READY);
+    }
+    if (ui_hover(x + 92, y, 150, 13))
+      ui_tooltip("A soft chime when a race counts down and starts, when someone asks to trade, and for chat. "
+                 "Sound (top of the panel) mutes everything.");
+    y += 18;
+    ui_text(x, y + 2, 8, C_DIM, "Panel spot");
+    bool moved = g_panel_ox >= 0 || g_panel_oy >= 0;
+    if (ui_button(x + 92, y, 150, 13, moved ? "Reset position" : "default (drag bar)", false, moved)) {
+      g_panel_ox = g_panel_oy = -1;
+      cfg_save();
+    }
+    if (ui_hover(x + 92, y, 150, 13))
+      ui_tooltip("Drag the blue top bar to move this panel anywhere. Click Reset position to put it back.");
+    y += 18;
+  } else if (g_opt_tab == 1) {
+    const LocalRace *L = race_local();
+    bool lobby = g_st.phase == PH_LOBBY;
+    int care = race_care();
+    ui_text(x, y + 2, 8, C_DIM, "Keep horses");
+    static const char *lab[3] = {"fed", "rested", "young"};
+    static const char *tip[3] = {"Feed your racers before a race (from your feed).",
+                                 "Rest tired racers before a race.",
+                                 "Keep racers young (the game's age limit)."};
+    static const float cbw[3] = {40, 56, 52};
+    float bx = x + 92;
+    for (int i = 0; i < 3; i++) {
+      if (ui_button(bx, y, cbw[i], 13, lab[i], care & (1 << i), true)) race_set_care(care ^ (1 << i));
+      if (ui_hover(bx, y, cbw[i], 13)) ui_tooltip("%s", tip[i]);
+      bx += cbw[i] + 4;
+    }
+    y += 16;
+    // once, now: the game's own ageing and sleep go on as usual otherwise
+    float fw = ui_text_w(8, "Feed & rest now") + 12;
+    if (ui_button(x + 92, y, fw, 13, "Feed & rest now", false, true)) {
+      int k = race_care_now(CARE_FOOD | CARE_REST);
+      toast(1, k ? "Fed and rested %d horse%s" : "No hungry or tired horse here or in the trailer", k, k == 1 ? "" : "s");
+    }
+    if (ui_hover(x + 92, y, fw, 13))
+      ui_tooltip("Feeds and rests the horses in your trailer and in this place, once. Unlike the switches above, "
+                 "horses can still get tired (and sleep) later.");
+    y += 18;
+    ui_text(x, y + 2, 8, C_DIM, "Bookie's tips");
+    if (ui_button(x + 92, y, 150, 13, g_skip_tips ? "skip them" : "let him talk", g_skip_tips, true))
+      g_skip_tips = !g_skip_tips;
+    if (ui_hover(x + 92, y, 150, 13))
+      ui_tooltip("Skip them: once you pick a bet at the race track, the mod clicks through what the bookie "
+                 "says, so Race! shows at once.");
+    y += 18;
+    if (g_mode != MODE_OFF) {
+      ui_text(x, y + 2, 8, C_DIM, "Enter horses");
+      if (ui_button(x + 92, y, 150, 13, g_auto_enter ? "the mod does it" : "I do it myself", g_auto_enter, true))
+        g_auto_enter = !g_auto_enter;
+      if (ui_hover(x + 92, y, 150, 13))
+        ui_tooltip(g_auto_enter ? "The mod takes your horse to the Paddock at the race track (paying the $25 entry) and "
+                                  "puts your horses on the Old track's start line. Click: you do it yourself."
+                                : "You put your horses in the race yourself. Click: the mod does it for you, at both tracks.");
+      y += 18;
+      if (g_mode == MODE_HOST) {
+        ui_text(x, y + 2, 8, C_DIM, "Start races");
+        if (ui_button(x + 92, y, 150, 13, g_auto_start ? "when all are ready" : "when I press Start", g_auto_start, true))
+          g_auto_start = !g_auto_start;
+        if (ui_hover(x + 92, y, 150, 13))
+          ui_tooltip("When all are ready: once every racer is ready the race starts by itself %d seconds later "
+                     "(time to bet). Anyone not ready any more stops it.", AUTO_START_MS / 1000);
+        y += 18;
+      }
+      if (g_me.racer) { // no horse of my own: race the game's horse in a lane (tests)
+        ui_text(x, y + 2, 8, C_DIM, "Test: lane");
+        int lanes = L->on_track && L->lanes > 0 ? L->lanes : 4;
+        for (int i = 0; i < lanes && i < 6; i++) {
+          char l[4];
+          snprintf(l, sizeof l, "%d", i + 1);
+          bool on = g_lane_manual && g_manual_lane == i;
+          if (ui_button(x + 92 + 20.0f * (float)i, y, 16, 13, l, on, lobby)) {
+            g_lane_manual = !on;
+            g_manual_lane = i;
+          }
+        }
+        y += 18;
+      }
+    }
+  } else {
+    y = ranch_rows(x, y, w);
+    y = separator(x, y, w);
+    ui_text(x, y + 2, 8, C_DIM, "Horse codes");
+    float ow = ui_text_w(8, "Folder") + 10;
+    float cw = bw - ow - 4;
+    if (cw > 110) cw = 110;
+    if (ui_button(x + 92, y, cw, 13, g_horse_codes ? "share and add" : "off", g_horse_codes, true))
+      g_horse_codes = !g_horse_codes;
+    if (ui_hover(x + 92, y, cw, 13))
+      ui_tooltip("Share and add: Records > Mine can copy a horse as a code (and a .horse file) and add horses "
+                 "from codes others share. Off: no codes, no files.");
+    if (ui_button(x + 92 + cw + 4, y, ow, 13, "Folder", false, true)) {
+      char dir[1100];
+      horses_dir(dir, sizeof dir);
+      if (!plat_open_dir(dir)) toast(2, "Could not open %s", dir);
+    }
+    if (ui_hover(x + 92 + cw + 4, y, ow, 13)) ui_tooltip("Open your horses folder (.horse files).");
+    y += 18;
+    static bool relay_editing;
+    ui_text(x, y + 3, 8, C_DIM, "Relay");
+    if (setting_field(&g_relay_field, &relay_editing, g_relay_str) && strcmp(g_relay_field.s, g_relay_str)) {
+      snprintf(g_relay_str, sizeof g_relay_str, "%s", g_relay_field.s);
+      cfg_save();
+      toast(1, g_relay_str[0] ? "Relay set: %s" : "No relay%s", g_relay_str);
+    }
+    field_draw(x + 92, y, bw, &g_relay_field, "none (host:47900)");
+    if (ui_hover(x + 92, y, bw, 14))
+      ui_tooltip("A relay server lets friends join over the internet with a room code. It is used from the next game you host or join.");
+    y += 18;
   }
-  ui_text_fit(x, y, 8, rgb(150, 145, 135), w, "Keys: Tab panel, T chat, Esc close.");
+  ui_text_fit(x, y, 8, rgb(150, 145, 135), w, "Keys: Tab panel, M map, T chat, B parent, Esc close.");
   return y + 10;
 }
 
@@ -2201,30 +2359,60 @@ static float any_top(float x0, float y0, float pw) {
 static void draw_panel(SDL_Renderer *r) {
   ui_mouse(g_mouse_x, g_mouse_y);
   ui_begin(r, g_out_w, g_out_h, g_click, g_click_x, g_click_y);
-  float H = ui_height(), x0 = 6, y0 = H * 0.155f, pw = 304, pad = 8; // below the game's money box
+  float W = ui_width(), H = ui_height(), pw = 304, pad = 8;
+  float mx = g_mouse_x / ui_scale(), my = g_mouse_y / ui_scale();
+  if (g_panel_drag && !g_mouse_down) {
+    g_panel_drag = false;
+    cfg_save();
+  }
+  if (g_panel_drag) {
+    g_panel_ox = mx - g_panel_gx;
+    g_panel_oy = my - g_panel_gy;
+  }
+  float x0 = g_panel_ox >= 0 ? g_panel_ox : 6;
+  float y0 = g_panel_oy >= 0 ? g_panel_oy : H * 0.155f; // below the game's money box
+  if (x0 < 2) x0 = 2;
+  if (x0 + pw > W - 2) x0 = W - 2 - pw;
+  if (y0 < 2) y0 = 2;
+  if (y0 > H - 60) y0 = H - 60;
   float x = x0 + pad, w = pw - 2 * pad;
-  g_panel_right = x0 + pw; // other boxes keep clear of it
-  g_panel_frame = g_frame_n;
-  map_panel_at((x0 + pw) * ui_scale());
   // measure first, so the box is the right height on every frame
   ui_set_dry(true);
   float ytab = any_top(x0, y0, pw);
   float content = panel_tab(x, ytab, w) - ytab;
-  ui_set_dry(false);
   float avail = H - 6 - ytab;
+  float cw = content > avail ? w - 8 : w; // leave room for the scrollbar when needed
+  if (cw != w) content = panel_tab(x, ytab, cw) - ytab;
+  ui_set_dry(false);
   float view_h = content < avail ? content : avail < 40 ? 40 : avail;
   g_scroll_max = content - view_h;
   if (g_scroll > g_scroll_max) g_scroll = g_scroll_max;
   if (g_scroll < 0) g_scroll = 0;
   float h = ytab - y0 + view_h + 2;
+  if (g_panel_oy >= 0 && y0 + h > H - 2 && y0 > 2) {
+    float ny = H - 2 - h;
+    if (ny < 2) ny = 2;
+    ytab -= y0 - ny;
+    y0 = ny;
+  }
+  g_panel_right = x0 < W * 0.5f ? x0 + pw : 0; // other boxes keep clear of it when on the left
+  g_panel_frame = g_frame_n;
+  map_panel_at(g_panel_right * ui_scale());
   ui_box(x0, y0, pw, h, C_BAND, 18);
   any_top(x0, y0, pw);
+  // drag the panel by any empty part of its blue header strip (header buttons clicked first)
+  if (ui_area(x0, y0, pw, 18)) {
+    g_panel_drag = true;
+    g_panel_gx = mx - x0;
+    g_panel_gy = my - y0;
+    g_panel_ox = x0;
+    g_panel_oy = y0;
+  }
   if (g_scroll_max > 0) ui_clip(x0 + 1, ytab, pw - 2, view_h);
-  panel_tab(x, ytab - g_scroll, w);
+  panel_tab(x, ytab - g_scroll, cw);
   if (g_scroll_max > 0) {
     ui_unclip();
     float th = view_h * view_h / content, ty = ytab + (view_h - th) * g_scroll / g_scroll_max;
-    float my = g_mouse_y / ui_scale();
     // the bar can be dragged (a click on its track jumps there)
     if (ui_area(x0 + pw - 9, ytab, 9, view_h)) {
       g_scroll_drag = true;
@@ -2256,8 +2444,7 @@ static float offline_top(float x0, float y0, float pw) {
   float tw0 = ui_text_shadow(x, y + 5, 10, rgb(255, 255, 255), "HORSEY MP");
   ui_rect(x + tw0 + 6, y + 7, 5, 5, rgb(255, 120, 120));
   ui_text(x + tw0 + 14, y + 6, 8, rgb(225, 243, 255), "offline");
-  float hw = ui_text_w(8, "Hide (Tab)") + 10;
-  if (ui_button(x + w - hw, y + 3, hw, 12, "Hide (Tab)", false, true)) g_off_panel = false;
+  header_buttons(x, y, w, false);
   y += 24;
   static bool editing;
   ui_text(x, y + 3, 8, C_DIM, "Your name");
@@ -2590,6 +2777,7 @@ bool mp_event(const SDL_Event *e) {
   if (e->type == SDL_EVENT_MOUSE_MOTION) {
     g_mouse_x = e->motion.x * (float)g_out_w / (float)(g_win_w ? g_win_w : 1);
     g_mouse_y = e->motion.y * (float)g_out_h / (float)(g_win_h ? g_win_h : 1);
+    if (!g_view_on) wm_mouse(e, g_mouse_x, g_mouse_y); // drag-pan the zoomed world map
     return false; // the game draws the cursor, so it follows the mouse
   }
   if ((e->type == SDL_EVENT_MOUSE_BUTTON_DOWN || e->type == SDL_EVENT_MOUSE_BUTTON_UP) &&
@@ -2624,7 +2812,8 @@ bool mp_event(const SDL_Event *e) {
   }
   if (e->type == SDL_EVENT_MOUSE_WHEEL) {
     bool over = g_mouse_x >= g_panel_x0 && g_mouse_x < g_panel_x1 && g_mouse_y >= g_panel_y0 && g_mouse_y < g_panel_y1;
-    if (over && g_panel && g_scroll_max > 0) {
+    bool panel_open = g_mode == MODE_OFF ? g_off_panel : g_panel;
+    if (over && panel_open && g_scroll_max > 0) {
       g_scroll -= e->wheel.y * 16;
       return true;
     }

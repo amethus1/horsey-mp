@@ -87,6 +87,9 @@ static void test_off(void) {
   // no game: nothing to show, nothing taken
   float b[4];
   CHECK(!wm_open());
+  CHECK(!wm_available());
+  wm_toggle();
+  CHECK(!wm_open());
   CHECK_EQ_INT(wm_wild_at(10, 10, b), 0);
   CHECK(wm_zoom_now() == 1.0f);
   SDL_Event e;

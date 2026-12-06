@@ -34,6 +34,8 @@
 // world map when open.
 void wm_draw(SDL_Renderer *r);
 bool wm_open(void);
+bool wm_available(void);
+void wm_toggle(void);
 // Input (output px for the mouse). Each returns true when it took the event.
 bool wm_key(const SDL_Event *e);        // M (and Escape while the world map is open)
 bool wm_mouse(const SDL_Event *e, float px, float py);
