@@ -19,6 +19,7 @@ static bool g_host_looking; // client: the host's address is being looked up
 static Bases g_tx, g_rx; // each player's Info base, as sent (host) and received (client)
 static void sure_reset(void);
 char g_relay_str[96]; // the relay to meet through, "" none
+char g_last_join[64]; // the code or address last joined (offered again next time)
 
 // ---------------------------------------------------------------- packets
 
@@ -504,6 +505,7 @@ static const char *bind_addr(void) {
 // Settings kept between games: mp.cfg in the copy's folder, "key=value" lines.
 //   name=Rider              my name in sessions
 //   relay=host:port         the relay to meet through (else HMP_RELAY, else none)
+//   join=KQXB               the code or address last joined
 static void cfg_path(char *out, size_t n) { snprintf(out, n, "%s/mp.cfg", hmp_home()); }
 
 void cfg_load(char *name, size_t nn) {
@@ -515,6 +517,7 @@ void cfg_load(char *name, size_t nn) {
     line[strcspn(line, "\r\n")] = 0;
     if (!strncmp(line, "name=", 5) && line[5]) snprintf(name, nn, "%s", line + 5);
     else if (!strncmp(line, "relay=", 6)) snprintf(g_relay_str, sizeof g_relay_str, "%s", line + 6);
+    else if (!strncmp(line, "join=", 5)) snprintf(g_last_join, sizeof g_last_join, "%s", line + 5);
   }
   fclose(f);
 }
@@ -526,6 +529,7 @@ void cfg_save(void) {
   if (!f) return;
   fprintf(f, "name=%s\n", g_me.name);
   if (g_relay_str[0]) fprintf(f, "relay=%s\n", g_relay_str);
+  if (g_last_join[0]) fprintf(f, "join=%s\n", g_last_join);
   fclose(f);
 }
 
@@ -587,6 +591,10 @@ bool start_join(const char *addr) {
     }
     if (!net_open(bind_addr(), 0)) return false;
     snprintf(g_host_str, sizeof g_host_str, "%s", addr);
+  }
+  if (strcmp(g_last_join, addr)) {
+    snprintf(g_last_join, sizeof g_last_join, "%s", addr);
+    cfg_save();
   }
   g_mode = MODE_CLIENT;
   session_reset();

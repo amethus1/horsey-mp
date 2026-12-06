@@ -2,9 +2,12 @@
 // tabs), the race and line-up view, the inspect card, the race HUD, chat, notices,
 // and which box a click or key goes to.
 #include "mp_internal.h"
+#include "map.h"
 
 // UI
 bool g_panel = true;
+float g_panel_right; // where the panel ended, in UI units, on frame g_panel_frame
+uint64_t g_panel_frame;
 bool g_view_on;
 static float g_panel_x0, g_panel_y0, g_panel_x1, g_panel_y1; // output px, last frame
 static float g_chat_x0, g_chat_y0, g_chat_x1, g_chat_y1;     // the Say bar while typing
@@ -16,6 +19,12 @@ float g_cam = 39;
 // UI state
 bool g_lineup;          // the line-up view is open (before a race)
 uint32_t g_hide_race;   // the player left this race's view for their own game
+static int g_sel_step;  // arrow keys: the card goes to the next (+1) or last (-1) horse
+static bool g_mouse_down; // the left button is held (dragging the scroll bar)
+static bool g_scroll_drag;
+static float g_scroll_grab; // where on the thumb it was taken (UI units)
+static int64_t g_copied_ms; // a Copy button says "Copied!" for a moment
+static const char *g_copied_what;
 bool g_sel;             // a horse is picked for its inspect card
 uint32_t g_sel_id;
 int g_sel_h;
@@ -55,7 +64,7 @@ static void entry_name(char *out, size_t n, const Entry *en) {
 typedef struct {
   char t[128];
   int64_t ms;
-  int kind; // 0 news, 1 good, 2 a problem
+  int kind; // 0 news, 1 good, 2 a problem, 3 a race starting (the race view counts it down itself)
 } Toast;
 static Toast g_toast[TOAST_N]; // newest first
 
@@ -115,7 +124,7 @@ static void toast_watch(void) {
   }
   if (phase >= 0 && (s->phase != phase || s->race_id != race)) {
     if (s->phase == PH_COUNTDOWN) {
-      toast(0, "Race %u starts in %d seconds", s->race_id, COUNTDOWN_MS / 1000);
+      toast(3, "Race %u starts in %d seconds", s->race_id, COUNTDOWN_MS / 1000);
     } else if (s->phase == PH_RESULTS) {
       for (int i = 0; i < RACE_LANES; i++)
         if (s->lane_id[i] && s->lane_place[i] == 1) {
@@ -142,6 +151,7 @@ static void draw_toasts(SDL_Renderer *r, bool view) {
     const Toast *t = &g_toast[i];
     int64_t life = t->kind == 2 ? 8000 : 5000, age = now - t->ms;
     if (!t->ms || age >= life) continue;
+    if (t->kind == 3 && view && g_st.phase == PH_COUNTDOWN) continue; // the big numbers say it
     float a = age > life - 600 ? (float)(life - age) / 600.0f : 1.0f;
     char cut[128];
     snprintf(cut, sizeof cut, "%s", t->t);
@@ -159,6 +169,31 @@ static void draw_toasts(SDL_Renderer *r, bool view) {
     y += 18;
   }
   ui_end();
+}
+
+// ---------------------------------------------------------------- boxes over the lanes
+
+// The race view's boxes (the board, the card, the results...), as drawn last frame in UI
+// units: the lane under the mouse is not lit, or picked, through them.
+#define COVER_N 12
+static float g_cover[2][COVER_N][4];
+static int g_ncover[2], g_cover_cur;
+
+static void cover_add(float x, float y, float w, float h) {
+  int c = g_cover_cur;
+  if (ui_dry() || g_ncover[c] >= COVER_N) return;
+  float *b = g_cover[c][g_ncover[c]++];
+  b[0] = x, b[1] = y, b[2] = x + w, b[3] = y + h;
+}
+
+static bool covered(void) {
+  float k = ui_scale(), mx = g_mouse_x / k, my = g_mouse_y / k;
+  int p = g_cover_cur ^ 1;
+  for (int i = 0; i < g_ncover[p]; i++)
+    if (mx >= g_cover[p][i][0] && mx < g_cover[p][i][2] && my >= g_cover[p][i][1] && my < g_cover[p][i][3]) return true;
+#define IN(n) (g_mouse_x >= n##_x0 && g_mouse_x < n##_x1 && g_mouse_y >= n##_y0 && g_mouse_y < n##_y1)
+  return IN(g_panel) || IN(g_trade) || IN(g_chat);
+#undef IN
 }
 
 // ---------------------------------------------------------------- the inspect card
@@ -241,6 +276,14 @@ static float card_body(SDL_Renderer *r, const Entry *e, int ne, int lane, float 
   }
   ui_text_fit(x, y + 1, 8, C_BLUE, w, "%s", st);
   y += 14;
+  if (p && p->id != g_me.id) { // trade with its owner, from here as from the map
+    char tl[40];
+    snprintf(tl, sizeof tl, "Trade with %.16s", p->name);
+    float tw = ui_text_w(8, tl) + 12;
+    bool busy = trading(g_me.id) || g_me.trade_with;
+    if (ui_button(x, y, tw, 14, tl, g_me.trade_with == p->id, !busy)) trade_start(p->id);
+    y += 18;
+  }
   if (!lobby && s->phase != PH_COUNTDOWN) return y; // bets are closed
   int stake = stake_on(en->id, en->h, !lobby && s->phase != PH_COUNTDOWN);
   bool mine = g_me.bet_on == en->id && g_me.bet_horse == en->h;
@@ -259,6 +302,7 @@ static void draw_card(SDL_Renderer *r, const Entry *e, int ne, int lane) {
   ui_set_dry(false);
   float cy = lobby ? 46 : H - h - 6;
   ui_box(cx, cy, cw, h, entry_col(&e[lane]), 16);
+  cover_add(cx, cy, cw, h);
   card_body(r, e, ne, lane, cx, cy, cw);
   ui_area(cx, cy, cw, h); // a click on the card stays on the card
 }
@@ -269,23 +313,39 @@ static void draw_card(SDL_Renderer *r, const Entry *e, int ne, int lane) {
 // off screen too), my bet, and Chat.
 static void draw_hud(const Entry *e, int ne) {
   const State *s = &g_st;
-  float x0 = 8, y0 = 8, w = 226, rowh = ne > 4 ? 4 : 6;
+  float x0 = 8, y0 = 8, w = 226, rowh = 9;
   float h = 15 + rowh * (float)(ne ? ne : 1) + 18;
   ui_box(x0, y0, w, h, C_BAND, 0);
+  cover_add(x0, y0, w, h);
   ui_text(x0 + 6, y0 + 4, 8, C_BLUE, "RACE %u", s->race_id);
   char pl[24];
   snprintf(pl, sizeof pl, "pool $%d", pool_now(true));
   ui_text(x0 + w - 6 - ui_text_w(8, pl), y0 + 4, 8, C_DIM, "%s", pl);
-  float tx = x0 + 8, tw = w - 22, y = y0 + 15;
+  float tx = x0 + 16, tw = w - 30, y = y0 + 15, dot = 5;
   for (int i = 0; i < ne; i++) {
     const HorsePose *hp = entry_pose(&e[i]);
     float p = hp && hp->valid ? hp->progress : 0;
     if (s->lane_frames[i] >= 0) p = 1;
     p = p < 0 ? 0 : p > 1 ? 1 : p;
+    bool hov = ui_hover(x0 + 2, y, w - 4, rowh);
+    if (hov) ui_rect(x0 + 2, y, w - 4, rowh, (Rgba){255, 240, 190, 200});
+    ui_text(x0 + 6, y + 1, 8, C_DIM, "%d", i + 1); // the lane
     ui_rect(tx, y + rowh / 2, tw, 1, rgb(214, 208, 192));
-    float dx = tx + p * tw - rowh / 2;
-    if (e[i].id == g_me.id) ui_rect(dx - 1, y - 1, rowh + 2, rowh + 2, C_GOLD);
-    ui_rect(dx, y, rowh, rowh, entry_col(&e[i]));
+    float dx = tx + p * tw - dot / 2, dy = y + (rowh - dot) / 2;
+    bool backed = g_me.bet > 0 && g_me.bet_on == e[i].id && g_me.bet_horse == e[i].h;
+    if (backed) ui_rect(dx - 2, dy - 2, dot + 4, dot + 4, C_GREEN); // my bet
+    if (e[i].id == g_me.id) ui_rect(dx - 1, dy - 1, dot + 2, dot + 2, C_GOLD); // mine
+    ui_rect(dx, dy, dot, dot, entry_col(&e[i]));
+    if (hov) {
+      char nm[40];
+      horse_name(nm, sizeof nm, e[i].id, e[i].h, true);
+      ui_tooltip("Lane %d: %s. Click for its card.", i + 1, nm);
+    }
+    if (ui_area(x0 + 2, y, w - 4, rowh)) { // the row: that horse's card
+      g_sel = true;
+      g_sel_id = e[i].id;
+      g_sel_h = e[i].h;
+    }
     y += rowh;
   }
   ui_rect(tx + tw + 1, y0 + 14, 1, rowh * (float)ne + 2, C_INK); // the finish
@@ -354,10 +414,18 @@ static void draw_race_view(SDL_Renderer *r) {
   ui_begin(r, g_out_w, g_out_h, g_click, g_click_x, g_click_y);
   float W = ui_width(), H = ui_height();
   float wu = (float)g_out_w / 320.0f / ui_scale(); // UI units per world unit
+  g_cover_cur ^= 1; // this frame's boxes; the hover goes by last frame's
+  g_ncover[g_cover_cur] = 0;
   // the picked horse, and the one under the mouse
   int sel = g_sel ? -1 : -2;
   for (int i = 0; i < ne && g_sel; i++)
     if (e[i].id == g_sel_id && e[i].h == g_sel_h) sel = i;
+  if (sel >= 0 && g_sel_step && ne > 1) { // the arrow keys, as < and >
+    sel = (sel + ne + g_sel_step) % ne;
+    g_sel_id = e[sel].id;
+    g_sel_h = e[sel].h;
+  }
+  g_sel_step = 0;
   if (sel == -1) g_sel = false; // it left
   int hover = -1;
   float band_t[RACE_LANES], band_b[RACE_LANES];
@@ -367,15 +435,14 @@ static void draw_race_view(SDL_Renderer *r) {
     band_b[i] *= wu;
     if (ui_hover(0, band_t[i], W, band_b[i] - band_t[i])) hover = i;
   }
-  // not through the panel (drawn over the lanes' left ends)
-  if (g_mouse_x >= g_panel_x0 && g_mouse_x < g_panel_x1 && g_mouse_y >= g_panel_y0 && g_mouse_y < g_panel_y1)
-    hover = -1;
+  if (covered()) hover = -1; // not through the boxes over the lanes
   if (hover >= 0 && hover != sel) ui_rect(0, band_t[hover], W, band_b[hover] - band_t[hover], (Rgba){255, 255, 255, 60});
   if (sel >= 0) ui_frame(1, band_t[sel], W - 2, band_b[sel] - band_t[sel], 2, rgb(255, 200, 40));
 
   if (lobby) { // the line-up
     const char *t = "THE LINE-UP";
     ui_box(W / 2 - 150, 4, 300, 36, C_BAND, 0);
+    cover_add(W / 2 - 150, 4, 300, 36);
     ui_text((W - ui_text_w(14, t)) / 2, 8, 14, C_INK, "%s", t);
     char sub[96];
     int placing = 0;
@@ -386,7 +453,9 @@ static void draw_race_view(SDL_Renderer *r) {
     ui_text_fit((W - ui_text_w(8, sub)) / 2, 27, 8, C_DIM, 290, "%s", sub);
     float bk = ui_text_w(8, "Back to my game (Esc)") + 12;
     if (ui_button(W - bk - 8, 8, bk, 16, "Back to my game (Esc)", false, true)) g_lineup = false;
+    cover_add(W - bk - 8, 8, bk, 16);
     if (g_mode == MODE_HOST) {
+      cover_add(W - 128, H - 26, 120, 18);
       int ready = 0;
       for (int i = 0; i < s->n; i++) ready += s->p[i].racer && s->p[i].ready;
       if (ui_button_style(W - 128, H - 26, 120, 18, "Start race", BTN_PRIMARY, false, ready > 0)) g_start_request = true;
@@ -394,6 +463,8 @@ static void draw_race_view(SDL_Renderer *r) {
   }
   // the host can end the race at any time (top right, clear of the lanes' name tags)
   bool end_btn = s->phase == PH_RACING && g_mode == MODE_HOST;
+  if (end_btn) cover_add(W - 86, 8, 78, 16);
+  if (!lobby) cover_add(W - ui_text_w(8, "Back to my game (Esc)") - 20 - (end_btn ? 86 : 0), 8, ui_text_w(8, "Back to my game (Esc)") + 12, 16);
   if (end_btn && ui_button_style(W - 86, 8, 78, 16, "End race", BTN_DANGER, false, true)) {
     g_end_request = true;
     hmp_log("mp: the host ended race %u", s->race_id);
@@ -410,8 +481,12 @@ static void draw_race_view(SDL_Renderer *r) {
     char t[16];
     if (to_start > 0) snprintf(t, sizeof t, "%d", (int)((to_start + 999) / 1000));
     else snprintf(t, sizeof t, "GO!");
-    float size = 40;
-    ui_text_shadow((W - ui_text_w(size, t)) / 2, 50, size, rgb(255, 255, 255), "%s", t);
+    // each number pops in big and settles; GO! in gold
+    int64_t into = to_start > 0 ? 1000 - (to_start - 1) % 1000 : -to_start; // ms into this one
+    float pop = into < 180 ? 1.0f - (float)into / 180.0f : 0;
+    float size = 40 + 24 * pop;
+    ui_text_shadow((W - ui_text_w(size, t)) / 2, 50 - 12 * pop, size, to_start > 0 ? rgb(255, 255, 255) : rgb(255, 205, 40),
+                   "%s", t);
   }
   if (s->phase == PH_RESULTS) {
     int used = ne;
@@ -420,6 +495,7 @@ static void draw_race_view(SDL_Renderer *r) {
     bool second = g_last_stake > 0 && s->pool_to_owner;
     if (second) bh += 12;
     ui_box(bx, by, bw, bh, C_GOLD, 20);
+    cover_add(bx, by, bw, bh);
     ui_text_shadow(bx + 10, by + 5, 11, rgb(255, 255, 255), "RACE %u RESULTS", s->race_id);
     float y = by + 26;
     int row = 0;
@@ -476,7 +552,6 @@ static void draw_race_view(SDL_Renderer *r) {
     }
   }
   ui_end();
-  race_draw_cursor(r);
 }
 
 // ---------------------------------------------------------------- typing
@@ -676,7 +751,9 @@ static void draw_chat(SDL_Renderer *r, bool click) {
   if (!show && !typing) return;
   ui_mouse(g_mouse_x, g_mouse_y);
   ui_begin(r, g_out_w, g_out_h, click && typing, g_click_x, g_click_y);
-  float W = ui_width(), bw = 330;
+  float W = ui_width(), bw = 18; // wide enough for every quick shout
+  for (size_t i = 0; i < sizeof k_shouts / sizeof k_shouts[0]; i++) bw += ui_text_w(8, k_shouts[i]) + 11;
+  if (bw < 330) bw = 330;
   float x = 100, y = ui_height() - 24;
   if (g_panel_x1 > 0) x = g_panel_x1 / ui_scale() + 10; // beside the open panel, not over it
   if (x + bw > W - 6) x = W - 6 - bw > 6 ? W - 6 - bw : 6;
@@ -720,6 +797,29 @@ static void draw_chat(SDL_Renderer *r, bool click) {
   ui_end();
 }
 
+// Not in a session: my name, and hosting or joining a game (the Play tab); Records and
+// Options work offline too.
+static Field g_name_field = {.max = NAME_LEN - 1}, g_join_field = {.max = 40}, g_relay_field = {.max = 63};
+bool g_off_panel; // the panel is closed until the player opens it (Tab)
+
+// A field that shows a setting: the setting while nobody edits it, and true once an edit
+// is done (Return, or the keyboard went elsewhere, say to a click on Host).
+static bool setting_field(Field *f, bool *editing, const char *value) {
+  if (ui_dry()) return false;
+  bool focus = g_focus == f, done = f->entered || (*editing && !focus);
+  f->entered = false;
+  *editing = focus;
+  if (!focus && !done) snprintf(f->s, sizeof f->s, "%s", value);
+  return done;
+}
+
+static void name_commit(void) {
+  if (g_name_field.s[0] && strcmp(g_name_field.s, g_me.name)) {
+    set_name(g_name_field.s);
+    cfg_save();
+  }
+}
+
 // ---------------------------------------------------------------- the panel
 
 // What the player should do or wait for now: one line, and a hint under it.
@@ -737,9 +837,14 @@ static void status_line(char *t, size_t tn, char *hint, size_t hn, Rgba *col) {
     return;
   }
   if (!in_session()) {
-    snprintf(t, tn, "Joining %s...", g_host_str);
-    snprintf(hint, hn, "Is the host's game running?");
-    *col = C_RED;
+    if (now_ms() - g_joined_ms < 4000) { // the first answer takes a moment
+      snprintf(t, tn, "Connecting to %s...", g_host_str);
+      *col = C_BLUE;
+    } else {
+      snprintf(t, tn, "Still joining %s...", g_host_str);
+      snprintf(hint, hn, "Is the host's game running, and the code right?");
+      *col = C_RED;
+    }
     return;
   }
   if (s->phase == PH_COUNTDOWN) {
@@ -805,8 +910,23 @@ float separator(float x, float y, float w) {
 }
 
 static void copy_text(const char *what, const char *text) {
-  if (SDL_SetClipboardText(text)) toast(1, "Copied %s %s", what, text);
-  else toast(2, "Could not copy the %s", what);
+  if (SDL_SetClipboardText(text)) {
+    toast(1, "Copied %s %s", what, text);
+    g_copied_ms = now_ms();
+    g_copied_what = what;
+  } else {
+    toast(2, "Could not copy the %s", what);
+  }
+}
+
+// A Copy button, which says "Copied!" (green) for a moment after. copy_w() wide.
+static float copy_w(void) { return ui_text_w(8, "Copied!") + 8; }
+static bool copy_button(float x, float y, const char *what, bool enabled) {
+  bool just = g_copied_what && !strcmp(g_copied_what, what) && now_ms() - g_copied_ms < 1500;
+  float w = copy_w();
+  bool hit = ui_button(x, y, w, 13, just ? "" : "Copy", false, enabled);
+  if (just) ui_text(x + (w - ui_text_w(8, "Copied!")) / 2, y + 3, 8, C_GREEN, "Copied!");
+  return hit;
 }
 
 // The top of the panel, the same on every tab: title, me and my money, how others
@@ -836,18 +956,25 @@ static float panel_top(float x0, float y0, float pw) {
   if (g_mode == MODE_HOST && rs == NET_RELAY_READY) {
     float tw = ui_text(x, y + 3, 8, C_DIM, "Room code");
     float cw = ui_text(x + tw + 6, y + 1, 11, C_BLUE, "%s", net_relay_code());
-    if (ui_button(x + tw + cw + 12, y, 36, 13, "Copy", false, true)) copy_text("room code", net_relay_code());
+    if (copy_button(x + tw + cw + 12, y, "room code", true)) copy_text("room code", net_relay_code());
   } else if (g_mode == MODE_HOST && rs == NET_RELAY_WAITING) {
     ui_text_fit(x, y + 3, 8, C_DIM, right - x - 4, "Getting a room code from the relay...");
   } else if (g_mode == MODE_HOST) {
     char ip[64], addr[96];
     net_lan_ip(ip, sizeof ip);
     snprintf(addr, sizeof addr, "%s:%d", ip[0] ? ip : "?", net_port());
-    float tw = ui_text(x, y + 3, 8, C_DIM, "Nearby join");
-    ui_text_fit(x + tw + 4, y + 3, 8, C_INK, right - 42 - x - tw - 6, "%s", addr);
-    if (ui_button(right - 40, y, 36, 13, "Copy", false, ip[0] != 0)) copy_text("address", addr);
+    // the whole address must show: shorten the label, or drop it, to make room
+    float room = right - copy_w() - 10 - x, aw = ui_text_w(8, addr);
+    const char *label = ui_text_w(8, "Nearby join") + 4 + aw <= room ? "Nearby join"
+                        : ui_text_w(8, "Join at") + 4 + aw <= room ? "Join at" : "";
+    float tw = label[0] ? ui_text(x, y + 3, 8, C_DIM, "%s", label) + 4 : 0;
+    ui_text_fit(x + tw, y + 3, 8, C_INK, room - tw, "%s", addr);
+    if (copy_button(right - copy_w() - 4, y, "address", ip[0] != 0)) copy_text("address", addr);
   } else {
-    ui_text_fit(x, y + 3, 8, C_DIM, right - x - 4, "In %s", g_host_str);
+    if (ui_text_w(8, "In ") + ui_text_w(8, g_host_str) <= right - x - 4)
+      ui_text(x, y + 3, 8, C_DIM, "In %s", g_host_str);
+    else
+      ui_text_fit(x, y + 3, 8, C_DIM, right - x - 4, "%s", g_host_str);
   }
   if (ui_button_style(right, y, 44, 13, "Leave", BTN_DANGER, false, true)) leave_session("left the session");
   y += 18;
@@ -946,10 +1073,10 @@ static float panel_race(float x, float y, float w) {
   if (ne) { // column names
     Rgba hc = rgb(150, 145, 135);
     ui_text(x + 12, y, 8, hc, "Horse");
-    ui_text(x + 82, y, 8, hc, "Owner");
-    ui_text(x + 130, y, 8, hc, "Status");
+    ui_text(x + 78, y, 8, hc, "Owner");
+    ui_text(x + 120, y, 8, hc, "Status");
     ui_text(x + 166, y, 8, hc, "Stake");
-    if (s->phase != PH_RESULTS) ui_text(x + 202, y, 8, hc, "Pays");
+    if (s->phase != PH_RESULTS) ui_text(x + 207, y, 8, hc, "Pays");
     y += 10;
   }
   for (int i = 0; i < ne; i++) {
@@ -963,20 +1090,20 @@ static float panel_race(float x, float y, float w) {
     ui_rect(x, y, 8, 8, col);
     char nm[24];
     entry_name(nm, sizeof nm, &e[i]);
-    ui_text_fit(x + 12, y, 8, e[i].id == g_me.id ? C_BLUE : C_INK, 66, "%s", nm);
-    ui_text_fit(x + 82, y, 8, C_DIM, 44, "%s", p ? p->name : "?");
+    ui_text_fit(x + 12, y, 8, e[i].id == g_me.id ? C_BLUE : C_INK, 62, "%s", nm);
+    ui_text_fit(x + 78, y, 8, C_DIM, 38, "%s", p ? p->name : "?");
     // status, as a coloured label
     if (lobby) {
       bool ready = p && p->ready, coming = p && p->placing;
-      ui_pill(x + 130, y, ready ? C_GREEN : coming ? C_BLUE : rgb(160, 155, 145), rgb(255, 255, 255), "%s",
+      ui_pill(x + 120, y, ready ? C_GREEN : coming ? C_BLUE : rgb(160, 155, 145), rgb(255, 255, 255), "%s",
               ready ? "ready" : coming ? "coming" : "busy");
     } else if (s->phase == PH_RESULTS) {
       int pl2 = s->lane_place[i];
       bool fin = s->lane_frames[i] >= 0;
       Rgba pc = !fin ? rgb(160, 155, 145) : pl2 == 1 ? C_BLUE : pl2 == 2 ? C_RED : pl2 == 3 ? C_GREEN : C_DIM;
-      ui_pill(x + 130, y, pc, rgb(255, 255, 255), "%s", fin ? place_name(pl2) : "DNF");
+      ui_pill(x + 120, y, pc, rgb(255, 255, 255), "%s", fin ? place_name(pl2) : "DNF");
     } else {
-      ui_text(x + 130, y, 8, C_DIM, "lane %d", i + 1);
+      ui_text(x + 120, y, 8, C_DIM, "lane %d", i + 1);
     }
     int stake = s->phase == PH_RESULTS && g_lane_stake_race == s->race_id && i < RACE_LANES
                     ? g_lane_stake[i] : stake_on(e[i].id, e[i].h, locked);
@@ -984,8 +1111,8 @@ static float panel_race(float x, float y, float w) {
     if (s->phase != PH_RESULTS) {
       char od[12];
       odds_text(od, sizeof od, stake, pool);
-      ui_text(x + 202, y, 8, stake ? C_GREEN : C_DIM, "%s", od);
-      if (stake && ui_hover(x + 200, y - 2, 34, 12))
+      ui_text(x + 207, y, 8, stake ? C_GREEN : C_DIM, "%s", od);
+      if (stake && ui_hover(x + 205, y - 2, 34, 12))
         ui_tooltip("If it wins, every $1 bet on it pays back about $%.2f (the whole pool shared by its backers).",
                    (double)pool / stake);
     }
@@ -1025,6 +1152,22 @@ static float panel_race(float x, float y, float w) {
     ui_text_fit(x, y, 8, C_DIM, w, "Watching: %s", watchers);
     y += lh;
   }
+  if (s->n > 1) { // trade with anyone here (also a click on their truck on the map)
+    float tx = x + ui_text(x, y + 3, 8, C_DIM, "Trade with") + 6;
+    bool busy = trading(g_me.id) || g_me.trade_with;
+    for (int i = 0; i < s->n; i++) {
+      const Info *p = &s->p[i];
+      if (p->id == g_me.id) continue;
+      float bw = ui_text_w(8, p->name) + 10;
+      if (tx + bw > x + w) {
+        tx = x + 58;
+        y += 15;
+      }
+      if (ui_button(tx, y, bw, 13, p->name, g_me.trade_with == p->id, !busy)) trade_start(p->id);
+      tx += bw + 3;
+    }
+    y += 17;
+  }
   y = separator(x, y, w);
 
   // my bet
@@ -1035,6 +1178,7 @@ static float panel_race(float x, float y, float w) {
   if (ui_button(x + 150, y, 22, 14, "+", false, can_bet)) g_me.bet += 5;
   if (ui_button(x + 176, y, 34, 14, "+25", false, can_bet)) g_me.bet += 25;
   if (ui_button(x + 214, y, 34, 14, "All", false, can_bet && g_me.money > 0)) g_me.bet = g_me.money;
+  if (ui_button(x + 252, y, 24, 14, "0", false, can_bet && g_me.bet > 0)) g_me.bet = 0;
   if (!ui_dry() && g_me.money >= 0 && g_me.bet > g_me.money && g_me.bet_race == 0) g_me.bet = g_me.money;
   y += 18;
   if (g_me.bet > 0 && g_me.bet_on) {
@@ -1230,6 +1374,21 @@ static float panel_options(float x, float y, float w) {
     bx += bw[i] + 4;
   }
   y += 18;
+  static bool relay_editing;
+  ui_text(x, y + 3, 8, C_DIM, "Relay");
+  if (setting_field(&g_relay_field, &relay_editing, g_relay_str) && strcmp(g_relay_field.s, g_relay_str)) {
+    snprintf(g_relay_str, sizeof g_relay_str, "%s", g_relay_field.s);
+    cfg_save();
+    toast(1, g_relay_str[0] ? "Relay set: %s" : "No relay%s", g_relay_str);
+  }
+  field_draw(x + 92, y, w - 92, &g_relay_field, "none (host:47900)");
+  if (ui_hover(x + 92, y, w - 92, 14))
+    ui_tooltip("A relay server lets friends join over the internet with a room code. It is used from the next game you host or join.");
+  y += 18;
+  if (g_mode == MODE_OFF) {
+    ui_text_fit(x, y, 8, rgb(150, 145, 135), w, "Tab hides the panel. Esc closes boxes.");
+    return y + 10;
+  }
   ui_text(x, y + 2, 8, C_DIM, "Race track");
   if (ui_button(x + 92, y, 150, 13, g_auto_enter ? "the mod enters it" : "I enter it myself", g_auto_enter, true))
     g_auto_enter = !g_auto_enter;
@@ -1250,14 +1409,22 @@ static float panel_options(float x, float y, float w) {
     }
     y += 18;
   }
-  ui_text_fit(x, y, 8, rgb(150, 145, 135), w, "Tab hides the panel. T opens chat. Esc closes boxes.");
+  ui_text_fit(x, y, 8, rgb(150, 145, 135), w, "Keys: Tab panel, T chat, Esc close.");
   return y + 10;
 }
+
+static float panel_play(float x, float y, float w);
+static float offline_top(float x0, float y0, float pw);
+static void draw_badge(SDL_Renderer *r);
 
 static float panel_tab(float x, float y, float w) {
   if (g_tab == TAB_RECORDS) return panel_records(x, y, w);
   if (g_tab == TAB_OPTIONS) return panel_options(x, y, w);
-  return panel_race(x, y, w);
+  return g_mode == MODE_OFF ? panel_play(x, y, w) : panel_race(x, y, w);
+}
+
+static float any_top(float x0, float y0, float pw) {
+  return g_mode == MODE_OFF ? offline_top(x0, y0, pw) : panel_top(x0, y0, pw);
 }
 
 static void draw_panel(SDL_Renderer *r) {
@@ -1265,9 +1432,12 @@ static void draw_panel(SDL_Renderer *r) {
   ui_begin(r, g_out_w, g_out_h, g_click, g_click_x, g_click_y);
   float H = ui_height(), x0 = 6, y0 = H * 0.155f, pw = 304, pad = 8; // below the game's money box
   float x = x0 + pad, w = pw - 2 * pad;
+  g_panel_right = x0 + pw; // other boxes keep clear of it
+  g_panel_frame = g_frame_n;
+  map_panel_at((x0 + pw) * ui_scale());
   // measure first, so the box is the right height on every frame
   ui_set_dry(true);
-  float ytab = panel_top(x0, y0, pw);
+  float ytab = any_top(x0, y0, pw);
   float content = panel_tab(x, ytab, w) - ytab;
   ui_set_dry(false);
   float avail = H - 6 - ytab;
@@ -1277,14 +1447,28 @@ static void draw_panel(SDL_Renderer *r) {
   if (g_scroll < 0) g_scroll = 0;
   float h = ytab - y0 + view_h + 2;
   ui_box(x0, y0, pw, h, C_BAND, 18);
-  panel_top(x0, y0, pw);
+  any_top(x0, y0, pw);
   if (g_scroll_max > 0) ui_clip(x0 + 1, ytab, pw - 2, view_h);
   panel_tab(x, ytab - g_scroll, w);
   if (g_scroll_max > 0) {
     ui_unclip();
     float th = view_h * view_h / content, ty = ytab + (view_h - th) * g_scroll / g_scroll_max;
+    float my = g_mouse_y / ui_scale();
+    // the bar can be dragged (a click on its track jumps there)
+    if (ui_area(x0 + pw - 9, ytab, 9, view_h)) {
+      g_scroll_drag = true;
+      g_scroll_grab = my >= ty && my < ty + th ? my - ty : th / 2;
+    }
+    if (g_scroll_drag && !g_mouse_down) g_scroll_drag = false;
+    if (g_scroll_drag && view_h > th) {
+      g_scroll = (my - g_scroll_grab - ytab) / (view_h - th) * g_scroll_max;
+      if (g_scroll < 0) g_scroll = 0;
+      if (g_scroll > g_scroll_max) g_scroll = g_scroll_max;
+      ty = ytab + (view_h - th) * g_scroll / g_scroll_max;
+    }
+    bool hov = g_scroll_drag || ui_hover(x0 + pw - 9, ytab, 9, view_h);
     ui_rect(x0 + pw - 5, ytab, 3, view_h, rgb(232, 228, 216));
-    ui_rect(x0 + pw - 5, ty, 3, th, rgb(160, 155, 145));
+    ui_rect(x0 + pw - (hov ? 6 : 5), ty, hov ? 5 : 3, th, hov ? rgb(120, 115, 105) : rgb(160, 155, 145));
   }
   ui_area(x0, y0, pw, h); // a click in the box stays in the box
   g_panel_x0 = x0 * ui_scale();
@@ -1295,11 +1479,8 @@ static void draw_panel(SDL_Renderer *r) {
   g_click = false;
 }
 
-// Not in a session: my name, and hosting or joining a game.
-static Field g_name_field = {.max = NAME_LEN - 1}, g_join_field = {.max = 40};
-bool g_off_panel; // the panel is closed until the player opens it (Tab)
-
-static float offline_body(float x0, float y0, float pw) {
+// The top when offline: title, my name, the tabs.
+static float offline_top(float x0, float y0, float pw) {
   float x = x0 + 8, y = y0, w = pw - 16;
   float tw0 = ui_text_shadow(x, y + 5, 10, rgb(255, 255, 255), "HORSEY MP");
   ui_rect(x + tw0 + 6, y + 7, 5, 5, rgb(255, 120, 120));
@@ -1307,25 +1488,43 @@ static float offline_body(float x0, float y0, float pw) {
   float hw = ui_text_w(8, "Hide (Tab)") + 10;
   if (ui_button(x + w - hw, y + 3, hw, 12, "Hide (Tab)", false, true)) g_off_panel = false;
   y += 24;
+  static bool editing;
   ui_text(x, y + 3, 8, C_DIM, "Your name");
-  if (!ui_dry() && g_focus != &g_name_field && !g_name_field.entered)
-    snprintf(g_name_field.s, sizeof g_name_field.s, "%s", g_me.name);
+  if (setting_field(&g_name_field, &editing, g_me.name)) name_commit();
   field_draw(x + 70, y, 140, &g_name_field, "your name");
-  if (!ui_dry() && (g_name_field.entered || (g_focus != &g_name_field && strcmp(g_name_field.s, g_me.name)))) {
-    g_name_field.entered = false;
-    if (g_name_field.s[0] && strcmp(g_name_field.s, g_me.name)) {
-      set_name(g_name_field.s);
-      cfg_save();
-    }
+  if (g_me.money >= 0) {
+    char m[24];
+    snprintf(m, sizeof m, "$%d", g_me.money);
+    ui_text(x + w - ui_text_w(9, m), y + 3, 9, C_GREEN, "%s", m);
   }
-  y += 18;
-  y = separator(x, y, w);
+  y += 20;
+  static const char *tabs[] = {"Play", "Records", "Options"};
+  float tw = (w - 8) / 3;
+  for (int i = 0; i < 3; i++)
+    if (ui_button_style(x + (tw + 4) * (float)i, y, tw, 15, tabs[i], BTN_TAB, g_tab == i, true) && g_tab != i) {
+      g_tab = i;
+      g_scroll = 0;
+    }
+  y += 17;
+  ui_rect(x0 + 1, y, pw - 2, 1, rgb(214, 208, 192));
+  return y + 5;
+}
+
+static float panel_play(float x, float y, float w) {
   ui_text(x, y, 11, C_INK, "Play with friends");
   y += 16;
   bool relay = g_relay_str[0] != 0;
-  if (ui_button_style(x, y, 100, 17, "Host a game", BTN_PRIMARY, false, true)) start_host(relay ? 0 : DEFAULT_PORT);
+  if (ui_button_style(x, y, 100, 17, "Host a game", BTN_PRIMARY, false, true)) {
+    name_commit();
+    start_host(relay ? 0 : DEFAULT_PORT);
+  }
   ui_text_fit(x + 108, y + 5, 8, C_DIM, w - 108, relay ? "Gives you a code for friends." : "For players nearby.");
   y += 23;
+  if (!ui_dry() && !g_join_field.s[0] && g_focus != &g_join_field) { // the last one joined
+    static bool filled;
+    if (!filled && g_last_join[0]) snprintf(g_join_field.s, sizeof g_join_field.s, "%s", g_last_join);
+    filled = true;
+  }
   ui_text(x, y + 3, 8, C_DIM, "Join");
   field_draw(x + 34, y, 176, &g_join_field, relay ? "code or address (Cmd+V)" : "address, like 192.168.1.5");
   bool join = ui_button_style(x + 216, y, w - 216, 14, "Join", BTN_PRIMARY, false, g_join_field.s[0] != 0);
@@ -1333,35 +1532,39 @@ static float offline_body(float x0, float y0, float pw) {
     g_join_field.entered = false;
     join = g_join_field.s[0] != 0;
   }
-  if (join) start_join(g_join_field.s);
-  y += 19;
-  if (!relay) {
-    ui_text_fit(x, y, 8, C_DIM, w, "Internet play: set a relay (README).");
-    y += 12;
+  if (join) {
+    name_commit();
+    start_join(g_join_field.s);
   }
-  return y + 2;
+  y += 19;
+  ui_text_fit(x, y, 8, C_DIM, w, relay ? "Through the relay %s (Options)." : "Internet play: set a relay in Options.%s",
+              relay ? g_relay_str : "");
+  return y + 12;
 }
 
-static void draw_badge(SDL_Renderer *r);
-void draw_offline(SDL_Renderer *r) {
-  if (!g_off_panel) {
-    draw_badge(r);
-    return;
+// The system's text input: on while one of the mod's fields has the keyboard (unless
+// the game had it on already).
+static void text_input(SDL_Renderer *r) {
+  SDL_Window *win = SDL_GetRenderWindow(r);
+  if (!win) return;
+  if (g_focus && !g_text_started && !SDL_TextInputActive(win)) g_text_started = SDL_StartTextInput(win);
+  if (!g_focus && g_text_started) {
+    SDL_StopTextInput(win);
+    g_text_started = false;
   }
-  ui_mouse(g_mouse_x, g_mouse_y);
-  ui_begin(r, g_out_w, g_out_h, g_click, g_click_x, g_click_y);
-  float x0 = 6, y0 = ui_height() * 0.155f, pw = 304;
-  ui_set_dry(true);
-  float h = offline_body(x0, y0, pw) - y0;
-  ui_set_dry(false);
-  ui_box(x0, y0, pw, h, C_BAND, 18);
-  offline_body(x0, y0, pw);
-  ui_area(x0, y0, pw, h);
-  g_panel_x0 = x0 * ui_scale();
-  g_panel_y0 = y0 * ui_scale();
-  g_panel_x1 = (x0 + pw) * ui_scale();
-  g_panel_y1 = (y0 + h) * ui_scale();
-  ui_end();
+}
+
+static void draw_panel(SDL_Renderer *r);
+
+// Each frame when not in a session: the panel (or its badge), notices, typing.
+void draw_offline(SDL_Renderer *r) {
+  toast_watch();
+  if (g_off_panel) draw_panel(r);
+  else draw_badge(r);
+  draw_toasts(r, false);
+  ui_tooltip_draw(r, g_out_w, g_out_h);
+  text_input(r);
+  race_draw_cursor(r);
   g_click = false;
 }
 
@@ -1385,18 +1588,6 @@ static void draw_badge(SDL_Renderer *r) {
   g_panel_y1 = (y + 16) * ui_scale();
   ui_end();
   g_click = false;
-}
-
-// The system's text input: on while one of the mod's fields has the keyboard (unless
-// the game had it on already).
-static void text_input(SDL_Renderer *r) {
-  SDL_Window *win = SDL_GetRenderWindow(r);
-  if (!win) return;
-  if (g_focus && !g_text_started && !SDL_TextInputActive(win)) g_text_started = SDL_StartTextInput(win);
-  if (!g_focus && g_text_started) {
-    SDL_StopTextInput(win);
-    g_text_started = false;
-  }
 }
 
 // Each frame: the mod's boxes over the game (view: the race view covers the game).
@@ -1426,6 +1617,7 @@ void panel_frame(SDL_Renderer *r, bool view) {
   draw_toasts(r, view);
   ui_tooltip_draw(r, g_out_w, g_out_h);
   text_input(r);
+  race_draw_cursor(r); // the game's cursor, again, over all of the mod's boxes
   g_click = false; // a click is for this frame's buttons only
 }
 
@@ -1468,6 +1660,10 @@ bool mp_event(const SDL_Event *e) {
       taken = false;
       return false;
     }
+    if (g_sel && g_view_on && (e->key.scancode == 79 || e->key.scancode == 80)) { // Right, Left
+      if (e->type == SDL_EVENT_KEY_DOWN) g_sel_step = e->key.scancode == 79 ? 1 : -1;
+      return true;
+    }
     if (e->key.key == 't' && in_session()) { // T: say something
       if (e->type == SDL_EVENT_KEY_DOWN && !e->key.repeat) chat_open();
       return true;
@@ -1479,6 +1675,9 @@ bool mp_event(const SDL_Event *e) {
     g_mouse_y = e->motion.y * (float)g_out_h / (float)(g_win_h ? g_win_h : 1);
     return false; // the game draws the cursor, so it follows the mouse
   }
+  if ((e->type == SDL_EVENT_MOUSE_BUTTON_DOWN || e->type == SDL_EVENT_MOUSE_BUTTON_UP) &&
+      e->button.button == SDL_BUTTON_LEFT)
+    g_mouse_down = e->type == SDL_EVENT_MOUSE_BUTTON_DOWN;
   if (e->type == SDL_EVENT_MOUSE_BUTTON_DOWN || e->type == SDL_EVENT_MOUSE_BUTTON_UP) {
     float px = e->button.x * (float)g_out_w / (float)(g_win_w ? g_win_w : 1);
     float py = e->button.y * (float)g_out_h / (float)(g_win_h ? g_win_h : 1);

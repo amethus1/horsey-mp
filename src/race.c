@@ -228,6 +228,7 @@ static SDL_Texture *g_cursor_tex;
 static float g_cursor_xy[6][2], g_cursor_uv[6][2];
 static SDL_FColor g_cursor_col[6];
 static int g_cursor_nv;
+static bool g_cursor_seen, g_cursor_now; // the game drew its cursor this frame
 
 static LocalRace g_local = {.bet_lane = -1, .own_lane = -1, .finish_frame = {-1, -1, -1, -1, -1, -1, -1, -1}};
 static HorsePose g_pose[LOCAL_MAX_LANES];
@@ -362,6 +363,7 @@ bool race_on_geometry(SDL_Texture *t, const float *xy, int xy_stride, const SDL_
   int n = hmp_game_frames(ra, fp, 8);
   if (has(ra, n, S_CURSOR)) {
     if (nv <= 6) { // remember it, to draw it again over the mod's screens
+      g_cursor_seen = true;
       g_cursor_tex = t;
       g_cursor_nv = nv;
       for (int i = 0; i < nv; i++) {
@@ -514,6 +516,8 @@ static void care_for_horses(void); // horse care, below
 static bool looks_like_horse(uint64_t obj, uint8_t f[4], int32_t *age, int32_t *max_age);
 
 void race_end_frame(float scale) {
+  g_cursor_now = g_cursor_seen; // (the game may hide its cursor: then so does the mod)
+  g_cursor_seen = false;
   LocalRace *L = &g_local;
   bool was_running = L->running;
   L->on_map = g_seen_map && !g_seen_old && !g_seen_track;
@@ -815,7 +819,7 @@ const HorsePose *race_pose(int lane) {
 void race_set_hidden(bool hidden) { g_hidden = hidden; }
 
 void race_draw_cursor(SDL_Renderer *r) {
-  if (!g_cursor_nv) return;
+  if (!g_cursor_nv || !g_cursor_now) return;
   SDL_RenderGeometryRaw(r, g_cursor_tex, &g_cursor_xy[0][0], 8, g_cursor_col, sizeof(SDL_FColor),
                         g_cursor_tex ? &g_cursor_uv[0][0] : NULL, 8, g_cursor_nv, NULL, 0, 0);
 }

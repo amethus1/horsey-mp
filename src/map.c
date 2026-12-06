@@ -252,6 +252,13 @@ static void draw_trucks(SDL_Renderer *r) {
   SDL_SetRenderDrawColor(r, cr, cg, cb, ca);
 }
 
+static float g_panel_px;   // the mod's panel's right edge, in output px, as drawn on frame g_panel_at
+static uint64_t g_panel_at;
+void map_panel_at(float right_px) {
+  g_panel_px = right_px;
+  g_panel_at = hmp_frame();
+}
+
 static SDL_FRect g_lab[MAX_REMOTE]; // labels drawn this frame, so the next go above
 static int g_nlab;
 
@@ -271,25 +278,41 @@ static void label(SDL_Renderer *r, float cx, float bottom, const char *name, con
   if (x + w > (float)ow - 2) x = (float)ow - 2 - w;
   if (y < 2) y = 2;
   if (y + hgt > (float)oh - 2) y = (float)oh - 2 - hgt;
-  // over another player's label (trucks parked together): go above it
-  for (int moved = 1, tries = 0; moved && tries < MAX_REMOTE; tries++) {
-    moved = 0;
-    for (int i = 0; i < g_nlab; i++) {
-      const SDL_FRect *o = &g_lab[i];
-      if (x < o->x + o->w && o->x < x + w && y < o->y + o->h && o->y < y + hgt) {
-        y = o->y - hgt - k;
-        moved = 1;
+  // a label at the window's edge stays clear of the open panel (it starts 15.5% down)
+  if (edge && g_panel_at + 2 >= hmp_frame() && x < g_panel_px + 4 && y + hgt > (float)oh * 0.155f)
+    x = g_panel_px + 4;
+  // over another player's label (trucks parked together): go above it, or below it
+  // when there is no room above
+  float y_was = y;
+  for (int dir = -1; dir <= 1; dir += 2) {
+    y = y_was;
+    for (int moved = 1, tries = 0; moved && tries < MAX_REMOTE; tries++) {
+      moved = 0;
+      for (int i = 0; i < g_nlab; i++) {
+        const SDL_FRect *o = &g_lab[i];
+        if (x < o->x + o->w && o->x < x + w && y < o->y + o->h && o->y < y + hgt) {
+          y = dir < 0 ? o->y - hgt - k : o->y + o->h + k;
+          moved = 1;
+        }
       }
     }
+    if (y >= 2) break;
   }
   bool pointer = !edge && y + hgt >= bottom - 1; // still right over the truck
   if (g_nlab < MAX_REMOTE) g_lab[g_nlab++] = (SDL_FRect){x, y, w, hgt};
   SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
-  SDL_SetRenderDrawColor(r, 252, 250, 240, 235);
+  // like the mod's other boxes: a warm shadow, a light face, an edge in their colour
+  SDL_SetRenderDrawColor(r, 40, 30, 10, 70);
+  SDL_FRect sh = {x + 2 * k, y + 2 * k, w, hgt};
+  SDL_RenderFillRect(r, &sh);
+  SDL_SetRenderDrawColor(r, 255, 253, 246, 248);
   SDL_FRect bg = {x, y, w, hgt};
   SDL_RenderFillRect(r, &bg);
-  SDL_SetRenderDrawColor(r, 115, 115, 115, 255);
-  SDL_RenderRect(r, &bg);
+  SDL_SetRenderDrawColor(r, col.r, col.g, col.b, 255);
+  for (int i = 0; i < (k >= 2 ? 2 : 1); i++) {
+    SDL_FRect e = {x + i, y + i, w - 2 * i, hgt - 2 * i};
+    SDL_RenderRect(r, &e);
+  }
   SDL_SetRenderDrawColor(r, col.r, col.g, col.b, 255);
   SDL_FRect s = {x + pad, y + pad + k, sw, sw};
   SDL_RenderFillRect(r, &s);
@@ -297,7 +320,7 @@ static void label(SDL_Renderer *r, float cx, float bottom, const char *name, con
   font_draw(r, x + pad + sw + 3 * k, y + pad, k, ink, name);
   if (*doing) font_draw(r, x + pad, y + pad + 10 * k, k * 0.75f, dim, doing);
   // a little pointer under the box, or an arrow at its side
-  SDL_SetRenderDrawColor(r, 252, 250, 240, 235);
+  SDL_SetRenderDrawColor(r, 255, 253, 246, 248);
   if (pointer) {
     for (int i = 0; i < 3; i++) {
       SDL_FRect t = {cx - (3 - i) * k, y + hgt + i * k, (float)(2 * (3 - i)) * k, k};

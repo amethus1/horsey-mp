@@ -159,6 +159,7 @@ bool start_host(int port);
 bool start_join(const char *addr);
 void leave_session(const char *why);
 void session_tick(void); // once a frame in a session
+extern char g_last_join[64]; // the code or address last joined (mp.cfg)
 // A message that must arrive (proto.h, SureHdr): to one player, or to = 0 everyone.
 void send_sure(uint32_t to, int type, const void *body, size_t len);
 void sure_tick(void); // once a frame: send again what has not been answered
@@ -251,6 +252,8 @@ const char *place_name(int p);
 // ---------------------------------------------------------------- panel.c
 // the panel and the mod's other boxes
 extern bool g_panel;
+extern float g_panel_right;
+extern uint64_t g_panel_frame;
 extern bool g_view_on;
 extern float g_click_x, g_click_y;
 extern int g_out_w, g_out_h, g_win_w, g_win_h;

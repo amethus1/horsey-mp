@@ -33,3 +33,5 @@ void map_player(uint32_t id, const char *name, const char *doing, Rgba col);
 // mouse gets a "click to trade" line.
 uint32_t map_truck_at(float px, float py);
 void map_mouse(float px, float py);
+// The panel is open this frame, out to right_px (output px): labels at the edge keep clear.
+void map_panel_at(float right_px);

@@ -114,8 +114,10 @@ others join.
 game*, and a box to type a room code (or an address) with *Join*. With a relay set
 (below), hosting gives a four-letter **room code** (*Room code KQXB, give it to
 friends*); friends type it and press Join. Without one, hosting shows your address
-for players on the same network. *Leave* in the panel ends the session. Your name and
-relay are kept in `build/run/NAME/mp.cfg`.
+for players on the same network, always in full. *Leave* in the panel ends the
+session. Offline the panel keeps its *Records* and *Options* tabs. Your name, relay
+(set it in *Options*) and the last address or code you joined are kept in
+`build/run/NAME/mp.cfg`.
 
 **The relay** (`tools/relay/relay.c`) lets friends meet across the internet without
 opening router ports: every player talks to it, and it passes packets on inside a
@@ -178,7 +180,8 @@ what is picked, its green for the main button). At the top, on every tab:
   the panel) to inspect it: a card with the horse drawn large on a patch of track,
   its name, owner, age (and the age it is too old to race at), its record in your
   record book (races, wins, top 3, best time), where it is now, the money on it and
-  what it pays, and *Back it*; **<** and **>** go through the other horses. *Back to
+  what it pays, *Back it* and *Trade with* its owner; **<** and **>** (or the arrow
+  keys) go through the other horses. *Back to
   my game* (or Escape) closes the line-up. The card also works during a race,
   smaller, at the bottom right.
 - **Line-up / Race**: every horse with its colour, name, owner, state (a coloured
@@ -186,7 +189,8 @@ what is picked, its green for the main button). At the top, on every tab:
   odds** (what a winning bet gets back, *2.7x*, from the pool as it stands; hover
   them for what that means) and a *Back* button. Racers with no horse out yet, and
   who is watching, are listed under it.
-- **My bet**: - / + (5 at a time), +25, All. *Back* on a horse sets $5 if no amount
+- **Trade with**: a button for each other player, to open a trade with them.
+- **My bet**: - / + (5 at a time), +25, All, 0. *Back* on a horse sets $5 if no amount
   is chosen yet. Under it: *If it wins now: about $16 back*.
 - The host's **Start race** (with how many racers and horses are ready) and *End
   race*.
@@ -197,11 +201,17 @@ one session to the next in `records.txt`), *Bettors* (bets won, money up or down
 *Loans* (with *Give back* / *Ask back* / *Take back*) and *Trades* (your last trades;
 hover one for all of it; every one is in `trades.txt`).
 
-**Options**: *Keep horses: fed / rested / young*, *Race track: the mod enters it / I
-enter it myself*, and a test lane (racing one of the game's own horses). Hover a
-button for what it does.
+**Options**: *Keep horses: fed / rested / young*, *Relay* (type a server; it is kept
+on Return or when you click away), *Race track: the mod enters it / I enter it
+myself*, and a test lane (racing one of the game's own horses). Hover a button for
+what it does.
 
-When the panel is taller than the window, its tab scrolls (mouse wheel).
+When the panel is taller than the window, its tab scrolls (mouse wheel, or drag the
+scrollbar).
+
+**During a race** the board at the top left shows each lane by number with how far
+its horse has got (yours ringed); click a row to inspect that horse. The start is
+counted down in big numbers, then *GO!*.
 
 **Chat**: press **T** (or *Chat* on the panel or the race board) for the Say bar: type
 a line and press Return (or *Send*), or click a quick shout (*Go go go!*, *Nice
