@@ -47,6 +47,16 @@ bool SDL_RenderGeometryRaw(SDL_Renderer *r, SDL_Texture *t, const float *xy, int
 bool SDL_SetRenderDrawBlendMode(SDL_Renderer *r, SDL_BlendMode m) { return true; }
 bool SDL_SetRenderDrawColor(SDL_Renderer *r, Uint8 cr, Uint8 cg, Uint8 cb, Uint8 ca) { return true; }
 bool SDL_SetRenderScale(SDL_Renderer *r, float sx, float sy) { return true; }
+bool SDL_SetRenderClipRect(SDL_Renderer *r, const SDL_Rect *rect) { return true; }
+bool SDL_GetRenderClipRect(SDL_Renderer *r, SDL_Rect *rect) { return false; }
+bool SDL_RenderClipEnabled(SDL_Renderer *r) { return false; }
+SDL_Window *SDL_GetRenderWindow(SDL_Renderer *r) { return NULL; }
+bool SDL_StartTextInput(SDL_Window *w) { return true; }
+bool SDL_StopTextInput(SDL_Window *w) { return true; }
+bool SDL_TextInputActive(SDL_Window *w) { return false; }
+bool SDL_SetClipboardText(const char *text) { return true; }
+char *SDL_GetClipboardText(void) { return NULL; }
+void SDL_free(void *mem) { free(mem); }
 
 // ---- hook.c
 void hmp_log(const char *fmt, ...) {

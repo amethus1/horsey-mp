@@ -180,7 +180,7 @@ void host_start(int64_t now) {
   char msg[96];
   snprintf(msg, sizeof msg, "race %u: %d horse%s of %d racer%s, starting in %d s", s->race_id,
            n, n == 1 ? "" : "s", players, players == 1 ? "" : "s", COUNTDOWN_MS / 1000);
-  note(msg);
+  hmp_log("mp: %s", msg); // everyone's panel shows the start
 }
 
 static void host_results(int64_t now) {
@@ -218,7 +218,7 @@ static void host_results(int64_t now) {
   char msg[96], wn[32] = "nobody";
   if (winner) horse_name(wn, sizeof wn, winner, win_horse, lanes_of(winner) > 1);
   snprintf(msg, sizeof msg, "race %u over: %s wins, pool $%lld", s->race_id, wn, (long long)pool);
-  note(msg);
+  hmp_log("mp: %s", msg); // everyone's panel shows the winner
 }
 
 void host_racing(int64_t now) {
@@ -909,30 +909,62 @@ bool mp_command(const char *cmd, const char *rest) {
     g_end_request = true;
   } else if (!strcmp(sub, "panel")) {
     g_panel = atoi(arg) != 0;
+    g_off_panel = g_panel;
+  } else if (!strcmp(sub, "chat")) { // mp chat: open the Say bar, as T does
+    chat_open();
+  } else if (!strcmp(sub, "esc")) { // mp esc: the Escape key, as the mod sees a real one
+    SDL_Event ev;
+    memset(&ev, 0, sizeof ev);
+    ev.type = SDL_EVENT_KEY_DOWN;
+    ev.key.scancode = 41;
+    ev.key.key = 27;
+    bool used = mp_event(&ev);
+    ev.type = SDL_EVENT_KEY_UP;
+    mp_event(&ev);
+    hmp_log("mp: escape %s", used ? "used by the mod" : "left to the game");
   } else if (!strcmp(sub, "lineup")) { // mp lineup 0|1: the line-up view
     g_lineup = atoi(arg) != 0;
-  } else if (!strcmp(sub, "type")) { // mp type TEXT|enter: keys as the mod sees real ones
+  } else if (!strcmp(sub, "type")) {
+    // mp type TEXT | enter | escape | backspace | paste | selectall: as the mod sees a
+    // real keyboard (text as the system's text input sends it)
     const char *t = rest + strspn(rest, " ");
     t += strcspn(t, " ");
     t += strspn(t, " ");
     SDL_Event ev;
     memset(&ev, 0, sizeof ev);
     ev.type = SDL_EVENT_KEY_DOWN;
-    if (!strcmp(t, "enter")) {
-      ev.key.scancode = 40;
-      mp_event(&ev);
-    } else {
-      static const char plain[] = "1234567890-=[];',./` ", shifted[] = "!@#$%^&*()_+{}:\"<>?~ ";
-      for (; *t; t++) {
-        char c = *t;
-        const char *sp = strchr(shifted, c);
-        bool up = (c >= 'A' && c <= 'Z') || (sp && c != ' ');
-        ev.key.key = (c >= 'A' && c <= 'Z') ? (uint32_t)(c + 32) : sp && c != ' ' ? (uint32_t)plain[sp - shifted] : (uint32_t)c;
-        ev.key.mod = up ? 1 : 0;
-        ev.key.scancode = 4;
+    static const struct { const char *name; uint32_t sc, key; uint16_t mod; } keys[] = {
+        {"enter", 40, 13, 0}, {"escape", 41, 27, 0}, {"backspace", 42, 8, 0},
+        {"paste", 25, 'v', 0x0400}, {"selectall", 4, 'a', 0x0400}};
+    bool special = false;
+    for (size_t k = 0; k < sizeof keys / sizeof keys[0]; k++)
+      if (!strcmp(t, keys[k].name)) {
+        ev.key.scancode = keys[k].sc;
+        ev.key.key = keys[k].key;
+        ev.key.mod = keys[k].mod;
         mp_event(&ev);
+        ev.type = SDL_EVENT_KEY_UP;
+        mp_event(&ev);
+        special = true;
       }
+    if (!special) {
+      ev.type = SDL_EVENT_TEXT_INPUT;
+      ev.text.text = t;
+      mp_event(&ev);
     }
+  } else if (!strcmp(sub, "wheel")) { // mp wheel DY: the mouse wheel, as the mod sees it
+    SDL_Event ev;
+    memset(&ev, 0, sizeof ev);
+    ev.type = SDL_EVENT_MOUSE_WHEEL;
+    ev.wheel.y = (float)atof(arg);
+    hmp_log("mp: wheel %s %s", arg, mp_event(&ev) ? "used by the mod" : "not used");
+  } else if (!strcmp(sub, "move")) { // mp move X Y: the mouse at window X, Y, as the mod sees it
+    SDL_Event ev;
+    memset(&ev, 0, sizeof ev);
+    ev.type = SDL_EVENT_MOUSE_MOTION;
+    ev.motion.x = (float)atof(arg);
+    ev.motion.y = (float)a2;
+    mp_event(&ev);
   } else if (!strcmp(sub, "say")) { // mp say TEXT
     const char *t = rest + strspn(rest, " ");
     t += strcspn(t, " ");
@@ -1037,8 +1069,18 @@ bool mp_command(const char *cmd, const char *rest) {
       g_sel_id = e[i].id;
       g_sel_h = e[i].h;
     }
-  } else if (!strcmp(sub, "options")) {
-    g_options = atoi(arg) != 0;
+  } else if (!strcmp(sub, "options")) { // mp options 0|1: the Options tab
+    g_tab = atoi(arg) ? TAB_OPTIONS : TAB_RACE;
+  } else if (!strcmp(sub, "tab")) { // mp tab race|records|options [horses|bettors|loans|trades]
+    g_tab = !strcmp(arg, "records") ? TAB_RECORDS : !strcmp(arg, "options") ? TAB_OPTIONS : TAB_RACE;
+    const char *t = rest + strspn(rest, " ");
+    t += strcspn(t, " ");
+    t += strspn(t, " ");
+    t += strcspn(t, " ");
+    t += strspn(t, " ");
+    static const char *subs[] = {"horses", "bettors", "loans", "trades"};
+    for (int i = 0; i < 4; i++)
+      if (!strcmp(t, subs[i])) g_rec_tab = i;
   } else {
     hmp_log("mp: unknown command '%s'", sub);
   }

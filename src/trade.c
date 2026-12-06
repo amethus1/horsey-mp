@@ -519,7 +519,7 @@ void trade_update(void) {
 }
 
 static void offer_row(float x, float y, const char *what, int have, bool mine, int *v, int step, int big) {
-  ui_text(x, y + 3, 8, C_INK, "%s", what);
+  ui_text_fit(x, y + 3, 8, C_INK, 50, "%s", what);
   if (!mine) {
     ui_text(x + 70, y + 3, 8, *v ? C_INK : C_DIM, what[0] == 'C' ? "$%d" : "%d", *v);
     return;
@@ -527,13 +527,26 @@ static void offer_row(float x, float y, const char *what, int have, bool mine, i
   if (ui_button(x + 52, y, 16, 14, "-", false, *v > 0)) *v = *v - step < 0 ? 0 : *v - step;
   ui_text(x + 72, y + 3, 8, C_INK, what[0] == 'C' ? "$%d" : "%d", *v);
   if (ui_button(x + 112, y, 16, 14, "+", false, *v + step <= have)) *v += step;
-  if (big && ui_button(x + 130, y, 28, 14, "+100", false, *v + big <= have)) *v += big;
+  if (big && ui_button(x + 130, y, 30, 14, "+100", false, *v + big <= have)) *v += big;
   if (!big) ui_text(x + 134, y + 3, 8, C_DIM, "of %d", have);
   if (*v > have && have >= 0) *v = have;
 }
 
+#define C_TEAL rgb(18, 150, 140)  // lent
+#define C_AMBER rgb(222, 132, 20) // given
+
+// A two-way switch half: filled in its colour when on.
+static bool toggle(float x, float y, float w, float h, const char *label, bool on, Rgba col) {
+  bool hov = ui_hover(x, y, w, h);
+  ui_rect(x, y, w, h, on ? col : hov ? rgb(255, 246, 196) : rgb(255, 255, 255));
+  ui_frame(x, y, w, h, 1, on ? col : rgb(168, 165, 158));
+  float tw = ui_text_w(8, label);
+  ui_text(x + (w - tw) / 2, y + (h - 8) / 2, 8, on ? rgb(255, 255, 255) : C_DIM, "%s", label);
+  return ui_area(x, y, w, h);
+}
+
 // My offer: cash, the tools I have, and animals from my trailer. Returns the y below.
-static float my_offer_rows(float x, float y, Offer *my, char *tip, size_t tn) {
+static float my_offer_rows(float x, float y, Offer *my) {
   int cash = my->cash;
   offer_row(x, y, "Cash", g_me.money, true, &cash, 10, 100);
   my->cash = cash;
@@ -546,8 +559,8 @@ static float my_offer_rows(float x, float y, Offer *my, char *tip, size_t tn) {
     y += 17;
   }
   y += 2;
-  ui_text(x, y, 8, C_DIM, g_my_ncargo ? "FROM YOUR TRAILER" : "Your trailer is empty");
-  y += 12;
+  ui_text(x, y, 8, rgb(150, 145, 135), g_my_ncargo ? "FROM YOUR TRAILER" : "Your trailer is empty");
+  y += 11;
   int picked = 0;
   for (int k = 0; k < OFFER_ANIMALS; k++) picked += my->animal[k] != 0;
   for (int i = 0; i < g_my_ncargo; i++) {
@@ -555,10 +568,8 @@ static float my_offer_rows(float x, float y, Offer *my, char *tip, size_t tn) {
     int slot = -1;
     for (int k = 0; k < OFFER_ANIMALS; k++)
       if (my->animal[k] == c->key) slot = k;
-    float bx = x + (float)(i % 2) * 94, by = y + (float)(i / 2) * 16;
-    char lab[24];
-    snprintf(lab, sizeof lab, "%.12s", c->name);
-    if (ui_button(bx, by, 90, 14, lab, slot >= 0, slot >= 0 || picked < OFFER_ANIMALS)) {
+    float bx = x + (float)(i % 2) * 92, by = y + (float)(i / 2) * 16;
+    if (ui_button(bx, by, 88, 14, c->name, slot >= 0, slot >= 0 || picked < OFFER_ANIMALS)) {
       if (slot >= 0) {
         my->animal[slot] = 0;
       } else {
@@ -569,8 +580,9 @@ static float my_offer_rows(float x, float y, Offer *my, char *tip, size_t tn) {
           }
       }
     }
-    if (ui_hover(bx, by, 90, 14))
-      snprintf(tip, tn, "%s: %s, %d of %d days", c->name, c->kind[0] ? c->kind : "animal", c->age, c->max_age);
+    if (ui_hover(bx, by, 88, 14))
+      ui_tooltip("%s: %s, %d of %d days. Click to %s it.", c->name, c->kind[0] ? c->kind : "animal", c->age,
+                 c->max_age, slot >= 0 ? "take back" : "offer");
   }
   y += (float)((g_my_ncargo + 1) / 2) * 16;
   // each animal picked: given (the default) or only lent
@@ -578,25 +590,25 @@ static float my_offer_rows(float x, float y, Offer *my, char *tip, size_t tn) {
     if (!my->animal[k]) continue;
     const CargoAnimal *c = cargo_of(g_me.id, my->animal[k]);
     bool lend = my->lend & (1u << k);
-    ui_text(x, y + 3, 8, C_DIM, "%.12s:", c ? c->name : "?");
-    if (ui_button(x + 96, y, 40, 13, "give", !lend, true)) my->lend &= (uint8_t)~(1u << k);
-    if (ui_button(x + 140, y, 40, 13, "lend", lend, true)) my->lend |= (uint8_t)(1u << k);
-    if (ui_hover(x + 140, y, 40, 13))
-      snprintf(tip, tn, "Lend: it comes back when they give it back or you ask");
+    ui_text_fit(x, y + 3, 8, C_INK, 86, "%s", c ? c->name : "?");
+    if (toggle(x + 92, y, 42, 13, "GIVE", !lend, C_AMBER)) my->lend &= (uint8_t)~(1u << k);
+    if (toggle(x + 136, y, 42, 13, "LEND", lend, C_TEAL)) my->lend |= (uint8_t)(1u << k);
+    if (ui_hover(x + 92, y, 42, 13)) ui_tooltip("Give: it is theirs for good.");
+    if (ui_hover(x + 136, y, 42, 13)) ui_tooltip("Lend: it comes back when they give it back or you ask for it.");
     y += 15;
   }
   return y;
 }
 
 // What they give, as text. Returns the y below.
-static float their_offer_rows(float x, float y, const Offer *o, uint32_t them) {
+static float their_offer_rows(float x, float y, float w, const Offer *o, uint32_t them) {
   ui_text(x, y + 3, 8, o->cash ? C_INK : C_DIM, "Cash");
   ui_text(x + 70, y + 3, 8, o->cash ? C_INK : C_DIM, "$%d", o->cash);
   y += 17;
   bool any = false;
   for (int i = 0; i < ITEMS; i++) {
     if (!o->item[i]) continue;
-    ui_text(x, y + 3, 8, C_INK, "%s", k_item_label[i]);
+    ui_text_fit(x, y + 3, 8, C_INK, 66, "%s", k_item_label[i]);
     ui_text(x + 70, y + 3, 8, C_INK, "%d", o->item[i]);
     y += 14;
     any = true;
@@ -604,14 +616,16 @@ static float their_offer_rows(float x, float y, const Offer *o, uint32_t them) {
   for (int k = 0; k < OFFER_ANIMALS; k++) {
     if (!o->animal[k]) continue;
     const CargoAnimal *c = cargo_of(them, o->animal[k]);
+    bool lent = o->lend & (1u << k);
     if (c) {
-      float w = ui_text(x, y + 3, 8, C_BLUE, "%.15s", c->name);
-      if (o->lend & (1u << k)) ui_text(x + w + 4, y + 3, 8, C_GREEN, "lent to you, %d of %d days", c->age, c->max_age);
-      else ui_text(x + w + 4, y + 3, 8, C_DIM, "%s, %d of %d days", c->kind[0] ? c->kind : "animal", c->age, c->max_age);
+      ui_text_fit(x, y + 3, 8, C_BLUE, w, "%s", c->name);
+      y += 12;
+      float pw = ui_pill(x, y + 3, lent ? C_TEAL : C_AMBER, rgb(255, 255, 255), "%s", lent ? "LENT TO YOU" : "GIVEN");
+      ui_text_fit(x + pw + 4, y + 3, 8, C_DIM, w - pw - 4, "%s, %d of %d days", c->kind[0] ? c->kind : "animal", c->age, c->max_age);
     } else {
       ui_text(x, y + 3, 8, C_BLUE, "an animal");
     }
-    y += 14;
+    y += 15;
     any = true;
   }
   if (!any) {
@@ -621,28 +635,44 @@ static float their_offer_rows(float x, float y, const Offer *o, uint32_t them) {
   return y;
 }
 
-// The trade box in the middle of the screen: a request, the two offers, Accept.
-void draw_trade(SDL_Renderer *r, bool click) {
-  g_trade_x0 = g_trade_y0 = g_trade_x1 = g_trade_y1 = 0;
+// Escape: the trade box goes (a request is turned down, a trade called off, a note put
+// away). False when there was none.
+bool trade_escape(void) {
   const Trade *t = my_trade();
-  bool noting = g_trade_note[0] && now_ms() - g_trade_note_ms < 8000;
-  if (!t && !noting && !g_me.trade_with) return;
-  ui_mouse(g_mouse_x, g_mouse_y);
-  ui_begin(r, g_out_w, g_out_h, click, g_click_x, g_click_y);
-  float W = ui_width(), bw = 400, x0 = (W - bw) / 2, y0 = 30, pad = 10, x = x0 + pad, y = y0 + pad;
-  static float last_h = 60;
-  ui_rect(x0, y0, bw, last_h, C_PAPER);
-  ui_frame(x0, y0, bw, last_h, 1, rgb(160, 150, 130));
+  bool open = t && t->status != TR_DONE && t->status != TR_OFF;
+  if (open && t->status == TR_ASKED && t->b == g_me.id && !g_me.trade_with) {
+    g_me.trade_no = t->a;
+    return true;
+  }
+  if (g_me.trade_with || open) {
+    trade_stop();
+    return true;
+  }
+  if (g_trade_note[0] && now_ms() - g_trade_note_ms < 8000) {
+    g_trade_note[0] = 0;
+    return true;
+  }
+  return false;
+}
+
+// What is in the trade box, from (x0, y0). Returns its bottom.
+static float trade_body(const Trade *t, float x0, float y0, float bw) {
+  float pad = 10, x = x0 + pad, y = y0, iw = bw - 2 * pad;
   bool a = t && t->a == g_me.id;
   const Info *o = t ? player(a ? t->b : t->a) : player(g_me.trade_with);
   const char *on = o ? o->name : "?";
+  Rgba white = rgb(255, 255, 255);
   if (!t || t->status == TR_DONE || t->status == TR_OFF) {
     if (g_me.trade_with && !t) { // asked, the host has not seen it yet
-      ui_text(x, y, 10, C_INK, "Asking %.16s to trade...", on);
+      ui_text_shadow(x, y + 5, 10, white, "TRADE");
+      y += 26;
+      ui_text_fit(x, y, 10, C_INK, iw, "Asking %.16s to trade...", on);
       y += 18;
-      if (ui_button(x, y, 60, 14, "Cancel", false, true)) trade_stop();
-      y += 18;
+      if (ui_button_style(x, y, 64, 15, "Cancel", BTN_DANGER, false, true)) trade_stop();
+      y += 20;
     } else {
+      ui_text_shadow(x, y + 5, 10, white, "TRADE");
+      y += 26;
       // the note can be long: two lines
       char l1[80], l2[96];
       snprintf(l1, sizeof l1, "%s", g_trade_note);
@@ -653,66 +683,88 @@ void draw_trade(SDL_Renderer *r, bool click) {
         snprintf(l1, sizeof l1, "%.*s", cut, g_trade_note);
         snprintf(l2, sizeof l2, "%s", g_trade_note + cut + 1);
       }
-      ui_text(x, y, 8, C_INK, "%s", l1);
+      ui_text_fit(x, y, 8, C_INK, iw, "%s", l1);
       y += 12;
-      if (l2[0]) ui_text(x, y, 8, C_INK, "%s", l2), y += 12;
-      y += 2;
-      if (ui_button(x, y, 40, 14, "OK", false, true)) g_trade_note[0] = 0;
-      y += 18;
+      if (l2[0]) ui_text_fit(x, y, 8, C_INK, iw, "%s", l2), y += 12;
+      y += 3;
+      if (ui_button_style(x, y, 44, 15, "OK", BTN_PRIMARY, false, true)) g_trade_note[0] = 0;
+      y += 20;
     }
   } else if (t->status == TR_ASKED && a) {
-    ui_text(x, y, 10, C_INK, "Asking %.16s to trade...", on);
+    ui_text_shadow(x, y + 5, 10, white, "TRADE");
+    y += 26;
+    ui_text_fit(x, y, 10, C_INK, iw, "Asking %.16s to trade...", on);
     y += 16;
     ui_text(x, y, 8, C_DIM, "Waiting for them to answer.");
     y += 14;
-    if (ui_button(x, y, 60, 14, "Cancel", false, true)) trade_stop();
-    y += 18;
+    if (ui_button_style(x, y, 64, 15, "Cancel", BTN_DANGER, false, true)) trade_stop();
+    y += 20;
   } else if (t->status == TR_ASKED) {
-    ui_text(x, y, 10, C_INK, "%.16s wants to trade with you", on);
+    ui_text_shadow(x, y + 5, 10, white, "TRADE");
+    y += 26;
+    ui_text_fit(x, y, 10, C_INK, iw, "%.16s wants to trade with you", on);
     y += 18;
-    if (ui_button(x, y, 60, 14, "Trade", true, true)) {
+    if (ui_button_style(x, y, 64, 15, "Trade", BTN_PRIMARY, false, true)) {
       g_me.trade_with = t->a;
       g_me.trade_ok = 0;
       memset(&g_me.offer, 0, sizeof g_me.offer);
     }
-    if (ui_button(x + 66, y, 76, 14, "No thanks", false, true)) g_me.trade_no = t->a;
-    y += 18;
-  } else { // open: the two offers
-    ui_text(x, y, 10, C_BLUE, "Trade with %.16s", on);
-    y += 18;
-    float cx = x + 200;
-    ui_text(x, y, 8, C_DIM, "YOU GIVE");
-    ui_text(cx, y, 8, C_DIM, "%.16s GIVES", on);
-    y += 14;
+    if (ui_button(x + 70, y, 76, 15, "No thanks", false, true)) g_me.trade_no = t->a;
+    y += 20;
+  } else { // open: the two offers, side by side
+    ui_text_shadow(x, y + 5, 10, white, "TRADE WITH %.16s", on);
+    if (ui_hover(x0, y0, bw, 18)) ui_tooltip("Esc or Cancel calls the trade off.");
+    y += 26;
+    float cx = x + 196, cw = iw - 196;
+    ui_text(x, y, 8, C_AMBER, "YOU GIVE");
+    ui_text_fit(cx, y, 8, C_TEAL, cw, "%.16s GIVES", on);
+    y += 13;
+    float top = y;
     const Offer *mine_seen = a ? &t->oa : &t->ob, *theirs = a ? &t->ob : &t->oa;
     Offer my = g_me.offer;
-    char tip[80] = "";
-    float ly = my_offer_rows(x, y, &my, tip, sizeof tip);
-    float ry = their_offer_rows(cx, y, theirs, a ? t->b : t->a);
+    float ly = my_offer_rows(x, y, &my);
+    float ry = their_offer_rows(cx, y, cw, theirs, a ? t->b : t->a);
     y = ly > ry ? ly : ry;
-    ui_text(x, y, 8, C_DIM, "%s", tip[0] ? tip : "");
-    if (!tip[0]) ui_text(x, y, 8, C_DIM, "You have $%d", g_me.money);
-    y += 12;
-    if (memcmp(&my, &g_me.offer, sizeof my)) g_me.offer = my;
+    ui_rect(x + 188, top - 12, 1, y - top + 12, rgb(214, 208, 192)); // between the two
+    ui_text(x, y + 1, 8, C_DIM, "You have $%d", g_me.money);
+    y += 13;
+    if (!ui_dry() && memcmp(&my, &g_me.offer, sizeof my)) g_me.offer = my;
     bool synced = !memcmp(mine_seen, &g_me.offer, sizeof g_me.offer);
     uint32_t h = trade_hash(t);
     bool i_ok = g_me.trade_ok == h, they_ok = o && o->trade_ok == h;
-    y = separator(x, y, bw - 2 * pad);
+    y = separator(x, y, iw);
     ui_text(x, y, 8, i_ok ? C_GREEN : C_DIM, i_ok ? "You accepted" : "You have not accepted");
-    ui_text(cx, y, 8, they_ok ? C_GREEN : C_DIM, they_ok ? "%.16s accepted" : "%.16s has not accepted", on);
+    ui_text_fit(cx, y, 8, they_ok ? C_GREEN : C_DIM, cw, they_ok ? "%.16s accepted" : "%.16s has not accepted", on);
     y += 14;
-    if (ui_button(x, y, 80, 15, i_ok ? "Accepted" : "Accept", i_ok, synced))
+    if (ui_button_style(x, y, 80, 16, i_ok ? "Accepted" : "Accept", BTN_PRIMARY, i_ok, synced))
       g_me.trade_ok = i_ok ? 0 : h;
-    if (ui_button(x + 86, y, 60, 15, "Cancel", false, true)) trade_stop();
-    ui_text(x + 154, y + 4, 8, C_DIM, "%s", !synced ? "sending your offer..." : they_ok && !i_ok ? "Accept to trade" : "");
-    y += 20;
-    ui_text(x, y, 8, C_DIM, "Accept is for these offers: after any change, accept again.");
-    y += 12;
+    if (ui_button_style(x + 86, y, 64, 16, "Cancel", BTN_DANGER, false, true)) trade_stop();
+    ui_text_fit(x + 158, y + 4, 8, C_DIM, iw - 158, "%s", !synced ? "sending your offer..." : they_ok && !i_ok ? "Accept to trade" : "");
+    y += 21;
+    ui_text_fit(x, y, 8, rgb(150, 145, 135), iw, "Accept is for these offers: after any change, accept again.");
+    y += 11;
   }
-  last_h = y - y0 + 4;
+  return y + 2;
+}
+
+// The trade box in the middle of the screen: a request, the two offers, Accept.
+void draw_trade(SDL_Renderer *r, bool click) {
+  g_trade_x0 = g_trade_y0 = g_trade_x1 = g_trade_y1 = 0;
+  const Trade *t = my_trade();
+  bool noting = g_trade_note[0] && now_ms() - g_trade_note_ms < 8000;
+  if (!t && !noting && !g_me.trade_with) return;
+  ui_mouse(g_mouse_x, g_mouse_y);
+  ui_begin(r, g_out_w, g_out_h, click, g_click_x, g_click_y);
+  float W = ui_width(), bw = 400, x0 = (W - bw) / 2, y0 = 30;
+  ui_set_dry(true);
+  float h = trade_body(t, x0, y0, bw) - y0;
+  ui_set_dry(false);
+  ui_box(x0, y0, bw, h, rgb(255, 175, 64), 18); // the game's menu orange
+  trade_body(t, x0, y0, bw);
+  ui_area(x0, y0, bw, h);
   g_trade_x0 = x0 * ui_scale();
   g_trade_y0 = y0 * ui_scale();
   g_trade_x1 = (x0 + bw) * ui_scale();
-  g_trade_y1 = (y0 + last_h) * ui_scale();
+  g_trade_y1 = (y0 + h) * ui_scale();
   ui_end();
 }

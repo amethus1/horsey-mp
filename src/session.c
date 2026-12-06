@@ -57,7 +57,7 @@ static void host_add_or_update(const Info *in, const NetAddr *from, int64_t now)
     s->used = true;
     char msg[96];
     snprintf(msg, sizeof msg, "%.16s joined", in->name);
-    note(msg);
+    hmp_log("mp: %s", msg); // the panel's notice comes from the roster
     hmp_log("mp: player %08x is %.16s", in->id, in->name);
   }
   s->info = *in;
@@ -73,7 +73,7 @@ void host_update(int64_t now) {
     if (g_slot[i].used && !g_slot[i].local && now - g_slot[i].last_ms > DROP_MS) {
       char msg[96];
       snprintf(msg, sizeof msg, "%.16s left", g_slot[i].info.name);
-      note(msg);
+      hmp_log("mp: %s", msg);
       g_slot[i].used = false;
     }
   }
