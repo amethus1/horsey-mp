@@ -125,6 +125,8 @@ void race_log_horses(void);
 // Horse care, an option: every horse the game draws (in the Paddock, at the track, on
 // the ranch) is kept fed, rested and/or young, so it can always be entered in a race.
 enum { CARE_FOOD = 1, CARE_REST = 2, CARE_AGE = 4 };
+// Care once, now (the Feed & rest now button): returns how many horses it changed.
+int race_care_now(int mask);
 void race_set_care(int mask);
 int race_care(void);
 // "all", "none", or any of "food", "rest" (or "sleep"), "age", separated by , or space.

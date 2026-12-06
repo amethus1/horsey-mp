@@ -153,14 +153,37 @@ static Remote *remote_for(uint32_t id, int h, bool create) {
 // ---------------------------------------------------------------- options
 
 // The options mp.cfg keeps besides the session's own (session.c, cfg_load).
+bool g_skip_tips; // click through the bookie's tips (Options)
+
+// The bookie's tips: once a bet is chosen on the race track, the game hides Race! while
+// he has more to say. With skip_tips on, click his speech box on (twice a second, 30
+// times at most on one visit), as a player would.
+static void skip_tips(void) {
+  static int64_t s_next;
+  static int s_clicks;
+  const LocalRace *L = race_local();
+  if (!g_skip_tips || !L->on_track || L->course != COURSE_MAIN) {
+    s_clicks = 0;
+    return;
+  }
+  if (L->running || L->bet_lane < 0 || L->race_button || s_clicks >= 30) return;
+  int64_t now = now_ms();
+  if (now < s_next) return;
+  s_next = now + 500;
+  s_clicks++;
+  hmp_click_world(278.0f, 70.0f); // the bookie's speech box
+}
+
 void opt_load(const char *key, const char *v) {
   if (!strcmp(key, "autostart")) g_auto_start = atoi(v) != 0;
+  else if (!strcmp(key, "skiptips")) g_skip_tips = atoi(v) != 0;
   else if (!strcmp(key, "chimes")) g_chimes = atoi(v) != 0;
   else if (!strcmp(key, "mute")) sound_set_muted(atoi(v) != 0);
 }
 
 void opt_save(char *out, size_t n) {
-  snprintf(out, n, "autostart=%d\nchimes=%d\nmute=%d\n", g_auto_start ? 1 : 0, g_chimes ? 1 : 0, sound_muted() ? 1 : 0);
+  snprintf(out, n, "autostart=%d\nchimes=%d\nmute=%d\nskiptips=%d\n", g_auto_start ? 1 : 0, g_chimes ? 1 : 0,
+           sound_muted() ? 1 : 0, g_skip_tips ? 1 : 0);
 }
 
 // Chimes for the start of a race: when the countdown begins, and at the start.
@@ -829,6 +852,7 @@ void mp_frame(SDL_Renderer *r, int out_w, int out_h, int win_w, int win_h) {
     }
   }
   cfg_tick();
+  skip_tips();
   if (g_mode == MODE_OFF) {
     parcels_tick(); // animals from before the game closed, and ones that timed out
     draw_offline(r);
@@ -1156,6 +1180,18 @@ bool mp_command(const char *cmd, const char *rest) {
   } else if (!strcmp(sub, "accept")) {
     const Trade *t = my_trade();
     if (t && t->status == TR_OPEN) g_me.trade_ok = trade_hash(t);
+  } else if (!strcmp(sub, "skiptips")) { // mp skiptips 0|1
+    g_skip_tips = atoi(arg) != 0;
+  } else if (!strcmp(sub, "roster")) { // mp roster: log every animal, trailer and places
+    static RosterAnimal r[256];
+    int n = cargo_roster(r, 256);
+    hmp_log("mp: roster %d", n);
+    for (int i = 0; i < n; i++) {
+      char where[48] = "Trailer";
+      if (r[i].place >= 0 && !game_scene_name(r[i].place, where, sizeof where)) snprintf(where, sizeof where, "?");
+      hmp_log("mp: roster %d %s (%d): %s %s %d/%d%s", i, where, r[i].place, r[i].a.kind, r[i].a.name, r[i].a.age,
+              r[i].a.max_age, r[i].mine ? " mine" : "");
+    }
   } else if (!strcmp(sub, "cargo")) { // mp cargo: log what is in my truck
     CargoAnimal c[CARGO_MAX];
     int n = cargo_list(c, CARGO_MAX);
@@ -1193,15 +1229,15 @@ bool mp_command(const char *cmd, const char *rest) {
     }
   } else if (!strcmp(sub, "options")) { // mp options 0|1: the Options tab
     g_tab = atoi(arg) ? TAB_OPTIONS : TAB_RACE;
-  } else if (!strcmp(sub, "tab")) { // mp tab race|records|options [horses|bettors|loans|trades]
+  } else if (!strcmp(sub, "tab")) { // mp tab race|records|options [horses|bettors|loans|trades|mine]
     g_tab = !strcmp(arg, "records") ? TAB_RECORDS : !strcmp(arg, "options") ? TAB_OPTIONS : TAB_RACE;
     const char *t = rest + strspn(rest, " ");
     t += strcspn(t, " ");
     t += strspn(t, " ");
     t += strcspn(t, " ");
     t += strspn(t, " ");
-    static const char *subs[] = {"horses", "bettors", "loans", "trades"};
-    for (int i = 0; i < 4; i++)
+    static const char *subs[] = {"horses", "bettors", "loans", "trades", "mine"};
+    for (int i = 0; i < 5; i++)
       if (!strcmp(t, subs[i])) g_rec_tab = i;
   } else {
     hmp_log("mp: unknown command '%s'", sub);

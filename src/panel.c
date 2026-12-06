@@ -29,7 +29,7 @@ bool g_sel;             // a horse is picked for its inspect card
 uint32_t g_sel_id;
 int g_sel_h;
 int g_tab;              // the panel's tab: TAB_RACE, TAB_RECORDS, TAB_OPTIONS
-int g_rec_tab;          // Records: 0 horses, 1 bettors, 2 loans, 3 trades
+int g_rec_tab;          // Records: 0 horses, 1 bettors, 2 loans, 3 trades, 4 my horses
 static float g_scroll, g_scroll_max; // the tab's content, scrolled (UI units)
 float g_mouse_x = -1, g_mouse_y = -1; // output px
 
@@ -1050,6 +1050,93 @@ static float panel_top(float x0, float y0, float pw) {
 }
 
 // Race: racing or watching, getting there, the horses, my bet, the host's buttons.
+// My trailer's horses with 2 days or fewer left, in one line ("" none). Read once a second.
+static const char *old_horses(void) {
+  static char line[160];
+  static uint64_t at;
+  if (at && g_frame_n - at < 60) return line;
+  at = g_frame_n;
+  line[0] = 0;
+  CargoAnimal c[CARGO_MAX];
+  int n = cargo_list(c, CARGO_MAX), len = 0, shown = 0;
+  for (int i = 0; i < n && len < (int)sizeof line - 40; i++) {
+    if (strcmp(c[i].kind, "Horse") || c[i].age == 255 || c[i].max_age == 255) continue;
+    int left = c[i].max_age - c[i].age;
+    if (left > 2) continue;
+    len += snprintf(line + len, sizeof line - (size_t)len, "%s%s (%s)", shown++ ? ", " : "", c[i].name,
+                    left <= 0 ? "last day" : left == 1 ? "1 day left" : "2 days left");
+  }
+  return line;
+}
+
+// A warning when a horse in the trailer is near the end of its days.
+static float old_warning(float x, float y, float w) {
+  const char *old = old_horses();
+  if (!old[0]) return y;
+  ui_text_fit(x, y, 8, C_RED, w, "Getting old: %s", old);
+  if (ui_hover(x, y - 2, w, 11))
+    ui_tooltip("These horses in your trailer have 2 days or fewer left: %s. Options: Keep horses young stops ageing.", old);
+  return y + 12;
+}
+
+// Go to: the two tracks, and (More places) every place this save knows, straight in
+// through the game's own way into a place, truck, trailer and horses with you. From
+// the map only.
+static bool g_places_open;
+static int place_cmp(const void *a, const void *b) { return strcmp((const char *)a + 4, (const char *)b + 4); }
+static float goto_rows(float x, float y, float w) {
+  ui_text(x, y + 3, 8, C_DIM, "Go to");
+  float bx = x + 78;
+  for (int i = (int)(sizeof k_places / sizeof k_places[0]) - 1; i >= 0; i--) {
+    float bw = ui_text_w(8, k_places[i].label) + 14;
+    if (ui_button_style(bx, y, bw, 14, k_places[i].label, BTN_PRIMARY, false, true)) travel_start(i);
+    bx += bw + 4;
+  }
+  const char *more = g_places_open ? "Fewer" : "More...";
+  float mw = ui_text_w(8, "More...") + 12;
+  if (bx + mw <= x + w && ui_button(bx, y, mw, 14, more, g_places_open, true)) g_places_open = !g_places_open;
+  y += 18;
+  if (!g_places_open) return y;
+  // the places, by name (read again now and then: a new one can open up)
+  typedef struct {
+    int32_t id;
+    char name[28];
+  } Spot;
+  static Spot spot[40];
+  static int n;
+  static uint64_t read_at;
+  if (!read_at || g_frame_n - read_at > 120) {
+    read_at = g_frame_n;
+    n = 0;
+    for (int id = 0; id < 40; id++) {
+      char nm[28];
+      if (!game_scene_name(id, nm, sizeof nm) || !nm[0]) continue;
+      if (!strcmp(nm, "Race Track") || !strcmp(nm, "Old Abandoned Track")) continue; // (above)
+      spot[n].id = id;
+      snprintf(spot[n].name, sizeof spot[n].name, "%s", nm);
+      n++;
+    }
+    qsort(spot, (size_t)n, sizeof spot[0], place_cmp);
+  }
+  if (!n) {
+    ui_text_fit(x, y, 8, C_DIM, w, "The places are not known in this game build.");
+    return y + 12;
+  }
+  float cw = (w - 8) / 3;
+  for (int i = 0; i < n; i++) {
+    float px = x + (cw + 4) * (float)(i % 3), py = y + 16.0f * (float)(i / 3);
+    if (ui_button(px, py, cw, 14, spot[i].name, false, true)) {
+      if (game_scene() == -1 && game_enter_scene(spot[i].id)) {
+        hmp_log("mp: went into %s", spot[i].name);
+        g_places_open = false;
+      } else {
+        toast(2, "Could not go to %s from here", spot[i].name);
+      }
+    }
+  }
+  return y + 16.0f * (float)((n + 2) / 3) + 2;
+}
+
 static float panel_race(float x, float y, float w) {
   State *s = &g_st;
   const LocalRace *L = race_local();
@@ -1078,15 +1165,9 @@ static float panel_race(float x, float y, float w) {
     }
     y += 18;
   }
+  y = old_warning(x, y, w);
   if (L->on_map && lobby) { // travel: truck, trailer and horses
-    ui_text(x, y + 3, 8, C_DIM, "Go to");
-    float bx = x + 78;
-    for (int i = (int)(sizeof k_places / sizeof k_places[0]) - 1; i >= 0; i--) {
-      float bw = ui_text_w(8, k_places[i].label) + 14;
-      if (ui_button_style(bx, y, bw, 14, k_places[i].label, BTN_PRIMARY, false, true)) travel_start(i);
-      bx += bw + 4;
-    }
-    y += 18;
+    y = goto_rows(x, y, w);
   }
   Entry e[RACE_LANES];
   int ne = entries(e);
@@ -1321,10 +1402,109 @@ static float row_bg(float x, float y, float w, int i, bool me) {
   return y;
 }
 
+// My horses: every horse in the trailer and in the places, read once a second.
+typedef struct {
+  RosterAnimal r;
+  char place[24];
+  char genes[120];
+  int best; // frames, -1 none
+} RosterRow;
+static RosterRow g_roster[64];
+static int g_nroster, g_roster_more, g_roster_theirs;
+
+static int roster_cmp(const void *a, const void *b) {
+  const RosterRow *x = a, *y = b;
+  if ((x->r.place < 0) != (y->r.place < 0)) return x->r.place < 0 ? -1 : 1; // the trailer first
+  int c = strcmp(x->place, y->place);
+  return c ? c : strcmp(x->r.a.name, y->r.a.name);
+}
+
+static void roster_read(void) {
+  static uint64_t at;
+  if (at && g_frame_n - at < 60) return;
+  at = g_frame_n;
+  static RosterAnimal all[256];
+  int n = cargo_roster(all, 256);
+  g_nroster = g_roster_more = g_roster_theirs = 0;
+  for (int i = 0; i < n; i++) {
+    if (strcmp(all[i].a.kind, "Horse")) continue;
+    if (!all[i].mine) {
+      g_roster_theirs++;
+      continue;
+    }
+    if (g_nroster == (int)(sizeof g_roster / sizeof g_roster[0])) {
+      g_roster_more++;
+      continue;
+    }
+    RosterRow *w = &g_roster[g_nroster++];
+    w->r = all[i];
+    if (all[i].place < 0) snprintf(w->place, sizeof w->place, "Trailer");
+    else if (!game_scene_name(all[i].place, w->place, sizeof w->place))
+      snprintf(w->place, sizeof w->place, "Place %d", all[i].place);
+    genes_line(all[i].a.genes, w->genes, sizeof w->genes);
+    w->best = -1;
+    for (int k = 0; k < g_nrec; k++)
+      if (!strcmp(g_rec[k].name, all[i].a.name) && !strcmp(g_rec[k].owner, g_me.name) && g_rec[k].best >= 0 &&
+          (w->best < 0 || g_rec[k].best < w->best))
+        w->best = g_rec[k].best;
+  }
+  qsort(g_roster, (size_t)g_nroster, sizeof g_roster[0], roster_cmp);
+}
+
+static float roster_rows(float x, float y, float w, Rgba hc) {
+  roster_read();
+  ui_text(x, y, 8, hc, "Horse");
+  ui_text(x + 84, y, 8, hc, "Where");
+  ui_text(x + 160, y, 8, hc, "Age");
+  ui_text(x + 196, y, 8, hc, "Speed");
+  ui_text(x + 244, y, 8, hc, "Best");
+  y += 11;
+  if (!g_nroster) {
+    ui_text_fit(x, y, 8, C_DIM, w, "No horses in your trailer or left in a place.");
+    y += 12;
+  }
+  for (int i = 0; i < g_nroster; i++) {
+    const RosterRow *r = &g_roster[i];
+    const CargoAnimal *a = &r->r.a;
+    int left = a->age != 255 && a->max_age != 255 ? a->max_age - a->age : 99;
+    row_bg(x, y, w, i, false);
+    ui_text_fit(x, y, 8, C_INK, 80, "%s", a->name);
+    ui_text_fit(x + 84, y, 8, r->r.place < 0 ? C_BLUE : C_DIM, 72, "%s", r->place);
+    if (a->age == 255) ui_text(x + 160, y, 8, C_DIM, "-");
+    else if (a->max_age == 255) ui_text(x + 160, y, 8, C_INK, "%d", a->age);
+    else ui_text(x + 160, y, 8, left <= 2 ? C_RED : C_INK, "%d/%d", a->age, a->max_age);
+    // "Speed x1.33, Long legs": the speed in its column, the rest by the mouse
+    if (!strncmp(r->genes, "Speed x", 7)) ui_text_fit(x + 196, y, 8, C_INK, 44, "x%.4s", r->genes + 7);
+    else ui_text(x + 196, y, 8, C_DIM, "-");
+    if (r->best >= 0) ui_text(x + 244, y, 8, C_INK, "%.2fs", r->best / 60.0);
+    else ui_text(x + 244, y, 8, C_DIM, "-");
+    if (ui_hover(x, y - 2, w, 12)) {
+      char age[48] = "age not known";
+      if (a->age != 255 && a->max_age != 255)
+        snprintf(age, sizeof age, "%d days old, %d left", a->age, left > 0 ? left : 0);
+      else if (a->age != 255) snprintf(age, sizeof age, "%d days old", a->age);
+      ui_tooltip("%s, in %s, %s. Genes: %s. Best: its best time in the races in Records.", a->name, r->place, age,
+                 r->genes[0] ? r->genes : "not known");
+    }
+    y += 12;
+  }
+  if (g_roster_more) {
+    ui_text_fit(x, y, 8, C_DIM, w, "and %d more", g_roster_more);
+    y += 12;
+  }
+  if (g_roster_theirs) {
+    ui_text_fit(x, y + 2, 8, C_DIM, w, "Not listed: %d horses of other people.", g_roster_theirs);
+    if (ui_hover(x, y, w, 12))
+      ui_tooltip("Horses in places where someone lives (the neighbours' farms and stables), and the Race Track's runners.");
+    y += 14;
+  }
+  return y;
+}
+
 static float panel_records(float x, float y, float w) {
-  static const char *sub[] = {"Horses", "Bettors", "Loans", "Trades"};
-  float sw = (w - 9) / 4;
-  for (int i = 0; i < 4; i++)
+  static const char *sub[] = {"Horses", "Bettors", "Loans", "Trades", "Mine"};
+  float sw = (w - 12) / 5;
+  for (int i = 0; i < 5; i++)
     if (ui_button_style(x + (sw + 3) * (float)i, y, sw, 13, sub[i], BTN_TAB, g_rec_tab == i, true) && g_rec_tab != i) {
       g_rec_tab = i;
       g_scroll = 0;
@@ -1412,6 +1592,8 @@ static float panel_records(float x, float y, float w) {
       ui_text_fit(x, y + 12, 8, C_DIM, w, "it comes back when you ask.");
       y += 24;
     }
+  } else if (g_rec_tab == 4) {
+    y = roster_rows(x, y, w, hc);
   } else {
     if (!g_nhist) {
       ui_text_fit(x, y, 8, C_DIM, w, "None yet. Click a player's truck to trade.");
@@ -1449,6 +1631,16 @@ static float panel_options(float x, float y, float w) {
     if (ui_hover(bx, y, bw[i], 13)) ui_tooltip("%s", tip[i]);
     bx += bw[i] + 4;
   }
+  y += 16;
+  // once, now: the game's own ageing and sleep go on as usual otherwise
+  float fw = ui_text_w(8, "Feed & rest now") + 12;
+  if (ui_button(x + 92, y, fw, 13, "Feed & rest now", false, true)) {
+    int k = race_care_now(CARE_FOOD | CARE_REST);
+    toast(1, k ? "Fed and rested %d horse%s" : "No hungry or tired horse here or in the trailer", k, k == 1 ? "" : "s");
+  }
+  if (ui_hover(x + 92, y, fw, 13))
+    ui_tooltip("Feeds and rests the horses in your trailer and in this place, once. Unlike the switches above, "
+               "horses can still get tired (and sleep) later.");
   y += 18;
   static bool relay_editing;
   ui_text(x, y + 3, 8, C_DIM, "Relay");
@@ -1490,6 +1682,13 @@ static float panel_options(float x, float y, float w) {
   if (ui_hover(x + 92, y, 150, 13))
     ui_tooltip("A soft chime when a race counts down and starts, when someone asks to trade, and for chat. "
                "Sound (top of the panel) mutes everything.");
+  y += 18;
+  ui_text(x, y + 2, 8, C_DIM, "Bookie's tips");
+  if (ui_button(x + 92, y, 150, 13, g_skip_tips ? "skip them" : "let him talk", g_skip_tips, true))
+    g_skip_tips = !g_skip_tips;
+  if (ui_hover(x + 92, y, 150, 13))
+    ui_tooltip("Skip them: once you pick a bet at the race track, the mod clicks through what the bookie "
+               "says, so Race! shows at once.");
   y += 18;
   if (g_me.racer) { // no horse of my own: race the game's horse in a lane (tests)
     ui_text(x, y + 2, 8, C_DIM, "Test: lane");
@@ -1635,7 +1834,13 @@ static float panel_play(float x, float y, float w) {
   y += 19;
   ui_text_fit(x, y, 8, C_DIM, w, relay ? "Through the relay %s (Options)." : "Internet play: set a relay in Options.%s",
               relay ? g_relay_str : "");
-  return y + 12;
+  y += 12;
+  y = old_warning(x, y, w);
+  if (race_local()->on_map) { // fast travel works on your own too
+    y = separator(x, y, w);
+    y = goto_rows(x, y, w);
+  }
+  return y;
 }
 
 // The system's text input: on while one of the mod's fields has the keyboard (unless

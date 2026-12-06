@@ -55,6 +55,14 @@ own, and plays the version it has when GitHub does not answer within 15 seconds.
 `HMP_UPDATE=0` skips it. Everyone in a session needs the same version: when they
 differ, the game says whose mod is older.
 
+**Your save is backed up.** Each copy plays its own save, `build/run/NAME/save/`,
+copied from your real one the first time; your real save is never written. Every
+launch first keeps a copy of it in `build/run/NAME/backups/` (the last five, dated;
+none when nothing changed). To start again from your real save (after playing
+without the mod, say), double-click **`Refresh Horsey MP Save.command`**: with the
+game closed, it shows what it will copy where, asks, backs up the copy's save and
+replaces it with the real one (`PLAY_AS=NAME` for a copy other than `play`).
+
 The mod works with the Apple-silicon game (the build in the table below). On an
 Intel Mac, or after a game update it does not know, it checks the game's code first
 and switches racing, the map, trading and money off rather than touch the wrong
@@ -123,8 +131,11 @@ game*, and a box to type a room code (or an address) with *Join*. With a relay s
 friends*); friends type it and press Join. Without one, hosting shows your address
 for players on the same network, always in full. *Leave* in the panel ends the
 session. Offline the panel keeps its *Records* and *Options* tabs. Your name, relay
-(set it in *Options*) and the last address or code you joined are kept in
-`build/run/NAME/mp.cfg`.
+(set it in *Options*), the last address or code you joined and every choice in
+*Options* (horse care, entering horses, Race or Watch, chimes, sound, starting races,
+the bookie's tips) are kept in `build/run/NAME/mp.cfg`, and come back next time.
+If the host goes quiet for 8 seconds the panel says *Lost touch with the host* and
+offers **Rejoin**, which joins the same game again in one click.
 
 **The relay** (`tools/relay/relay.c`) lets friends meet across the internet without
 opening router ports: every player talks to it, and it passes packets on inside a
@@ -185,7 +196,9 @@ what is picked, its green for the main button). At the top, on every tab:
 
 - **I want to: Race / Watch**, then *Horses: 1 2 3 4* at the old track and *Go to:
   Old track / Race track* on the map, which takes you straight in through the
-  game's own way into a place (as reaching it by truck does).
+  game's own way into a place (as reaching it by truck does). *More...* opens every
+  other place your save knows (Lasso-Mart, the Saloon, the farms...), and works
+  offline too, from the *Play* tab.
 - **See the line-up**: a view of every racer's horses on their start lines, live,
   as they are put out (all players see each other's). Click a horse (or its row in
   the panel) to inspect it: a card with the horse drawn large on a patch of track,
@@ -306,9 +319,13 @@ How racing works:
   panel choose *Race*, then *Options*, *Test: race lane* (or set `HMP_RACE=3` before
   launching).
 - **Spectators** choose *Watch*. Anyone can bet: press *Back* next to a horse.
+  After a race, **Repeat: $X on NAME** puts the same bet on the same horse again.
 - Horses go by the names their players gave them, read off the game's own name
   labels (a horse whose name is not known yet shows as *Rider #2*).
-- The **host** presses *Start race*. Up to 8 horses go in: every ready racer's first
+- The **host** presses *Start race*, or chooses *Options: Start races: when all are
+  ready*: once every racer is ready the race starts by itself 10 seconds later
+  (time to bet; the panel counts down), and stops counting if anyone is no longer
+  ready. Up to 8 horses go in: every ready racer's first
   horse, then their second, and so on. A racer still putting horses out is not
   ready until they are all out. With more than 4 horses the lanes are closer
   together.
@@ -339,6 +356,8 @@ How racing works:
 - **Back to my game** (top right of the race screen, or Escape) leaves the race or
   its results for your own game, at any time; *Watch the race* / *See the results* in
   the panel goes back to it.
+- The results stay up for 15 seconds; the host's **Next race** (in the panel and at
+  the bottom right of the race view) ends them after 3.
 - After the results the mod clicks your race on, so your game goes back to the
   betting booth (at the old track: *Restart*, and your horses go out again). Your
   horse is then no longer entered: enter one again for the next race (or the mod
@@ -351,15 +370,33 @@ trailer and in the place you are in, drawn or not, from being hungry, tired or t
 old to race, so it can race again straight away. The game only lets a tired
 horse sleep, and sleeping is what moves its days on: turn *rested* off for a night.
 Without the panel: `HMP_CARE=all` (or `food,rest,age`) at launch, or the command
-`care all|none|food,rest,age`.
+`care all|none|food,rest,age`. *Options: Feed & rest now* does it once, straight away,
+for the horses in the trailer and in the place you are in. A red line in the panel
+warns when a horse in your trailer has 2 days or fewer left (*Getting old: Jackie, 2
+days left*).
+
+**More, for anyone:**
+
+- **Records: Mine** lists your horses: the ones in your trailer and the ones you left
+  in a place no one lives in (the Old Abandoned Track, say), with where they are,
+  their age (red when 2 days or fewer are left), their speed gene and their best time
+  in your record book; hover a row for all its genes. The neighbours' horses and the
+  Race Track's runners are left out.
+- **Chimes**: a soft chime when a race counts down and starts, when someone asks you
+  to trade, and for chat (*Options: Chimes*). **Sound** in the panel's header mutes
+  the game and the mod at once.
+- **Options: Bookie's tips: skip them**: once you pick a bet at the race track, the
+  mod clicks through what the bookie has to say, so *Race!* shows at once.
 
 The same actions as commands (`tools/cmd.sh` or `HMP_SCRIPT`): `mp host [PORT]`,
 `mp join HOST:PORT`, `mp name NAME`, `mp race` (my own horse), `mp race LANE` (the
 game's horse in that lane), `mp horses N` (old track: horses to put out), `mp watch`,
 `mp bet NAME AMOUNT` (or `NAME#2` for a racer's second horse), `mp bet none`, `mp start`,
 `mp end`, `mp go track|old`, `mp scene` (log where I am and the game's places),
-`mp enter N` (go into place N, from the map), `mp autoenter 0|1`, `mp leave`, `mp relay HOST:PORT|none`,
-`mp say TEXT`, `mp chat` (open the Say bar), `mp type TEXT|enter|escape|backspace|paste|selectall` (into the focused text box), `mp esc` (the Escape key), `mp move X Y`, `mp wheel DY`, `mp tab race|records|options [horses|bettors|loans|trades]`, `mp panel 0|1`, `mp lineup 0|1`, `mp view 0|1` (the race view on or off), `mp pick N` (inspect
+`mp enter N` (go into place N, from the map), `mp autoenter 0|1`, `mp next` (host: end the
+results), `mp autostart 0|1`, `mp mute 0|1`, `mp chime N` (play chime N), `mp skiptips 0|1`,
+`mp rejoin`, `mp roster` (log every animal and where it is), `mp leave`, `mp relay HOST:PORT|none`,
+`mp say TEXT`, `mp chat` (open the Say bar), `mp type TEXT|enter|escape|backspace|paste|selectall` (into the focused text box), `mp esc` (the Escape key), `mp move X Y`, `mp wheel DY`, `mp tab race|records|options [horses|bettors|loans|trades|mine]`, `mp panel 0|1`, `mp lineup 0|1`, `mp view 0|1` (the race view on or off), `mp pick N` (inspect
 horse N on screen, 0 none), `mp options 0|1`. Trading: `mp trade NAME` (ask),
 `mp trade none`, `mp yes`, `mp no`, `mp offer CASH LASSOS`, `mp item I N` (offer N of
 tool I: 0 lasso, 1 shovel, 2 gun shots, 3 fence, 4 balloon), `mp give N` (offer, or not,
@@ -385,8 +422,6 @@ and UBSan; no game or SDL needed, and CI runs them on every push.
 
 - The Paddock entry drags at fixed spots (the corral, the signs), measured on a
   1440x810 window; other sizes scale with it, but this is checked in one save only.
-- *Go to* places the truck at positions measured in one save: the tracks are at
-  the same place on every map as far as we know, but this is not yet checked.
 - When racing one of the game's horses, the *Win?* bet the mod makes on that lane
   is paid or lost in your game as usual.
 - Each racing horse sends a pose of about 550 bytes (a plain horse) to 800 (a big
@@ -407,7 +442,8 @@ and UBSan; no game or SDL needed, and CI runs them on every push.
 - If a delivery confirmation is lost for a whole minute while the animal did arrive,
   both games end up with it (the giver gets it back rather than losing it). The same
   goes for a game that closes while an animal is on its way.
-- Truck trading works with the arm64 game only, and checks the game build first.
+- *Mine* tells your horses from the neighbours' by where they are: a horse you leave
+  in a place where someone lives is not listed.
 
 ## How it works
 
@@ -467,6 +503,8 @@ does the same.
 | `src/genes.c` | horse genes: reads the game's `genes.xml` at run time (never shipped) and works out what a horse's genes make of it, as the game does |
 | `src/net.c` | UDP sockets (BSD or Winsock), and the relay client |
 | `src/plat.c` | what the mod needs from macOS or Windows: clock, files, reading memory |
+| `src/sound.c` | the chimes (made up as the mod plays them), and muting the game's sound |
+| `tools/backup_save.sh` | keeps the last five saves of a copy (`launch.sh` runs it) |
 | `tools/win/` | Windows: the launcher (`hmp_launch.c`), `SDL3.def`, the .bat, the CI test |
 | `tools/relay/relay.c` | the relay server: rooms with codes, passes packets on |
 | `tests/` | unit tests and fuzzing of the pure logic (`make test`) |

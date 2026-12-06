@@ -52,5 +52,15 @@ bool game_scene_name(int id, char *out, size_t n); // the game's name for it ("R
 bool game_scene_xy(int id, float *x, float *y);    // where it is on the map
 int game_scene_find(const char *name);             // the index of the one so named, -1 none
 bool game_enter_scene(int id); // from the map: go in, as reaching it by truck does
+// Every animal in the game: the trailer's (place -1), then each place's (its index).
+// mine: in the trailer or in a place no one lives in (the neighbours' places and the
+// Race Track's entrants are theirs). Returns how many (0 .. max). Only the trailer
+// where places are not known.
+typedef struct {
+  CargoAnimal a;
+  int place;
+  bool mine;
+} RosterAnimal;
+int cargo_roster(RosterAnimal *out, int max);
 // The animals in the trailer and in the place I am in (their objects), drawn or not.
 int game_care_animals(uint64_t *out, int max);

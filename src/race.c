@@ -1306,8 +1306,10 @@ static bool looks_like_horse(uint64_t obj, uint8_t f[4], int32_t *age, int32_t *
          *max_age < 1000 && f[1] <= 1 && f[2] <= 1;
 }
 
-static void care_for_horses(void) {
-  if (!g_care || hmp_frame() % 10) return;
+// Horse care with these needs (CARE_*), once, for the horses drawn now and those in the
+// trailer and in this place, drawn or not. Returns how many horses it changed.
+static int care_apply(int mask) {
+  int changed = 0;
   // the horses drawn now, then those in the trailer and in this place, drawn or not
   uint64_t objs[64 + 128];
   int n = 0;
@@ -1323,16 +1325,30 @@ static void care_for_horses(void) {
     uint8_t f[4];
     int32_t age, max_age;
     if (!looks_like_horse(obj, f, &age, &max_age)) continue;
-    uint8_t want1 = g_care & CARE_FOOD ? 0 : f[1], want2 = g_care & CARE_REST ? 0 : f[2];
+    uint8_t want1 = mask & CARE_FOOD ? 0 : f[1], want2 = mask & CARE_REST ? 0 : f[2];
+    bool did = false;
     if (want1 != f[1] || want2 != f[2]) {
       f[1] = want1;
       f[2] = want2;
       int32_t v;
       memcpy(&v, f, 4);
-      scan_write_i32(obj + HORSE_FLAGS, v);
+      did = scan_write_i32(obj + HORSE_FLAGS, v);
     }
-    if (g_care & CARE_AGE && age > max_age - 2) scan_write_i32(obj + HORSE_AGE, max_age - 2);
+    if (mask & CARE_AGE && age > max_age - 2) did |= scan_write_i32(obj + HORSE_AGE, max_age - 2);
+    changed += did;
   }
+  return changed;
+}
+
+static void care_for_horses(void) {
+  if (!g_care || hmp_frame() % 10) return;
+  care_apply(g_care);
+}
+
+int race_care_now(int mask) {
+  int n = care_apply(mask);
+  hmp_log("care: once, %d horse%s", n, n == 1 ? "" : "s");
+  return n;
 }
 
 void race_log_horses(void) {

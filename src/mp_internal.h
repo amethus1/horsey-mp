@@ -192,6 +192,7 @@ extern bool g_role_chosen;
 extern bool g_start_request;
 extern bool g_end_request;
 extern bool g_next_request; // host: the results are over (Next race)
+extern bool g_skip_tips;
 extern bool g_auto_start;   // host: start races by themselves once everyone is ready
 extern int g_repeat_stake;  // my last stake, and on what, for Repeat
 extern uint32_t g_repeat_on;

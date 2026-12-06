@@ -308,27 +308,29 @@ static void animal_name(uint64_t a, char *out, size_t n) {
   if (r) read_str(r, out, n);
 }
 
+// What the panel shows of one animal object.
+static void fill_animal(uint64_t a, CargoAnimal *c) {
+  memset(c, 0, sizeof *c);
+  c->key = key_of(a);
+  animal_name(a, c->name, sizeof c->name);
+  char kind[6] = {0};
+  scan_read(a + AN_KIND, kind, sizeof kind);
+  for (int k = 0; k < 6 && kind[k] >= ' ' && kind[k] < 127; k++) c->kind[k] = kind[k];
+  int age = rd32(a + AN_AGE, -1), mx = rd32(a + AN_MAX_AGE, -1);
+  c->age = age >= 0 && age < 255 ? (uint8_t)age : 255;
+  c->max_age = mx >= 0 && mx < 255 ? (uint8_t)mx : 255;
+  if (!c->name[0]) snprintf(c->name, sizeof c->name, "%s", c->kind[0] ? c->kind : "animal");
+  uint8_t ga[GENES_N], gb[GENES_N];
+  if (genes_ready() && cargo_genes(a, ga, gb)) genes_card(ga, gb, c->genes);
+}
+
 int cargo_list(CargoAnimal *out, int max) {
   if (!calls_ok()) return 0;
   uint64_t a[CARGO_MAX * 2];
   if (max > CARGO_MAX * 2) max = CARGO_MAX * 2;
   int n = trailer_animals(a, max, NULL);
   if (n < 0) return 0;
-  for (int i = 0; i < n; i++) {
-    CargoAnimal *c = &out[i];
-    memset(c, 0, sizeof *c);
-    c->key = key_of(a[i]);
-    animal_name(a[i], c->name, sizeof c->name);
-    char kind[6] = {0};
-    scan_read(a[i] + AN_KIND, kind, sizeof kind);
-    for (int k = 0; k < 6 && kind[k] >= ' ' && kind[k] < 127; k++) c->kind[k] = kind[k];
-    int age = rd32(a[i] + AN_AGE, -1), mx = rd32(a[i] + AN_MAX_AGE, -1);
-    c->age = age >= 0 && age < 255 ? (uint8_t)age : 255;
-    c->max_age = mx >= 0 && mx < 255 ? (uint8_t)mx : 255;
-    if (!c->name[0]) snprintf(c->name, sizeof c->name, "%s", c->kind[0] ? c->kind : "animal");
-    uint8_t ga[GENES_N], gb[GENES_N];
-    if (genes_ready() && cargo_genes(a[i], ga, gb)) genes_card(ga, gb, c->genes);
-  }
+  for (int i = 0; i < n; i++) fill_animal(a[i], &out[i]);
   return n;
 }
 
@@ -670,6 +672,35 @@ int game_care_animals(uint64_t *out, int max) {
   return n;
 }
 
+int cargo_roster(RosterAnimal *out, int max) {
+  int n = 0;
+  if (!calls_ok() || max <= 0) return 0;
+  uint64_t t = rd64(at(G_TRAILER));
+  for (int place = -1; place < LOCS_MAX && n < max; place++) {
+    uint64_t loc = place < 0 ? 0 : scene_ok() ? scene_loc(place) : 0;
+    uint64_t list = place < 0 ? (t ? t + TR_ANIMALS : 0) : loc ? loc + LOC_ANIMALS : 0;
+    uint64_t b = list ? rd64(list) : 0, e = list ? rd64(list + 8) : 0;
+    if (!b || e < b || (e - b) % 8 || (e - b) / 8 > 256) continue; // empty, or not a list we know
+    // Someone else's: a place a person lives in ("SmartHuman": the owner and their
+    // horses), and the Race Track's entrants (copies of the neighbours' horses).
+    char nm[48];
+    bool theirs = place >= 0 && game_scene_name(place, nm, sizeof nm) && !strcmp(nm, "Race Track");
+    for (uint64_t p = b; p < e && !theirs; p += 8) {
+      char kind[6] = {0};
+      uint64_t a = rd64(p);
+      theirs = a && scan_read(a + AN_KIND, kind, sizeof kind) && !memcmp(kind, "SmartH", 6);
+    }
+    for (uint64_t p = b; p < e && n < max; p += 8) {
+      uint64_t a = rd64(p);
+      if (!a) continue;
+      fill_animal(a, &out[n].a);
+      out[n].mine = !theirs;
+      out[n++].place = place;
+    }
+  }
+  return n;
+}
+
 bool game_enter_scene(int id) {
   if (game_scene() != -1 || !scene_loc(id)) return false; // from the map, to a place it has
   uint64_t g = rd64(at(GAME_G));
@@ -695,6 +726,12 @@ int game_scene_find(const char *name) {
 int game_care_animals(uint64_t *out, int max) {
   (void)out, (void)max;
   return 0;
+}
+int cargo_roster(RosterAnimal *out, int max) {
+  CargoAnimal c[CARGO_MAX];
+  int n = cargo_list(c, max < CARGO_MAX ? max : CARGO_MAX);
+  for (int i = 0; i < n; i++) out[i].a = c[i], out[i].place = -1, out[i].mine = true;
+  return n;
 }
 bool game_enter_scene(int id) {
   (void)id;

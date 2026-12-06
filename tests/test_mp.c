@@ -872,7 +872,33 @@ static void fuzz_receive(void) {
   memset(&g_st, 0, sizeof g_st);
 }
 
+// The Options saved in mp.cfg come back as they were.
+static void test_options_round_trip(void) {
+  bool keep[4] = {g_auto_start, g_chimes, g_skip_tips, sound_muted()};
+  for (int pass = 0; pass < 2; pass++) {
+    g_auto_start = pass == 0, g_chimes = pass != 0, g_skip_tips = pass == 0;
+    sound_set_muted(pass != 0);
+    char buf[256];
+    opt_save(buf, sizeof buf);
+    g_auto_start = g_chimes = g_skip_tips = pass != 0;
+    sound_set_muted(pass == 0);
+    for (char *line = strtok(buf, "\n"); line; line = strtok(NULL, "\n")) {
+      char *eq = strchr(line, '=');
+      CHECK(eq != NULL);
+      if (!eq) continue;
+      *eq = 0;
+      opt_load(line, eq + 1);
+    }
+    CHECK(g_auto_start == (pass == 0) && g_chimes == (pass != 0) && g_skip_tips == (pass == 0));
+    CHECK(sound_muted() == (pass != 0));
+  }
+  opt_load("nonsense", "1"); // unknown keys are left alone
+  g_auto_start = keep[0], g_chimes = keep[1], g_skip_tips = keep[2];
+  sound_set_muted(keep[3]);
+}
+
 void test_mp(void) {
+  test_options_round_trip();
   test_state_round_trip();
   test_state_short_buffers();
   test_state_bad_counts();
