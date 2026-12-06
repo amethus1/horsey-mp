@@ -272,3 +272,17 @@ void state_clean(State *s) {
     if (s->lane_place[i] < 0 || s->lane_place[i] > 8) s->lane_place[i] = 0;
   }
 }
+
+// A place's name as it reads after "at": "the Saloon", "Lasso-Mart", "home". Names
+// of a kind of place take "the"; the names of farms, shops and people's places do not.
+const char *place_text(const char *name) {
+  static char out[40];
+  static const char *const k_the[] = {"Race Track", "Old Abandoned Track", "Paddock", "Cave", "Tent",
+                                      "Saloon", "Power Plant", "Sumo Ring", "Hypnotist", "CRISPR Lab",
+                                      "Normal Suburban House", "Circus", "Jockey Club"};
+  if (!strcmp(name, "My House")) return "home"; // their own house, in their game
+  bool the = false;
+  for (size_t i = 0; i < sizeof k_the / sizeof k_the[0]; i++) the |= !strcmp(name, k_the[i]);
+  snprintf(out, sizeof out, "%s%.*s", the ? "the " : "", (int)(sizeof out - 5), name);
+  return out;
+}

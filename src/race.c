@@ -7,7 +7,9 @@
 #include "race.h"
 
 #include "font.h"
+#include "cargo.h"
 #include "game.h"
+#include "genes.h"
 #include "hmp.h"
 
 #include <math.h>
@@ -670,8 +672,12 @@ void race_end_frame(float scale) {
       if (i < L->lanes && ri >= 0 && g_raw[ri].key && looks_like_horse(g_raw[ri].key, f, &age, &max_age)) {
         L->lane_age[i] = age;
         L->lane_max_age[i] = max_age;
+        uint8_t ga[GENES_N], gb[GENES_N];
+        if (genes_ready() && cargo_genes(g_raw[ri].key, ga, gb)) genes_card(ga, gb, L->lane_genes[i]);
+        else memset(L->lane_genes[i], 0, sizeof L->lane_genes[i]);
       } else {
         L->lane_age[i] = L->lane_max_age[i] = -1;
+        memset(L->lane_genes[i], 0, sizeof L->lane_genes[i]);
       }
     }
   }
@@ -1302,8 +1308,17 @@ static bool looks_like_horse(uint64_t obj, uint8_t f[4], int32_t *age, int32_t *
 
 static void care_for_horses(void) {
   if (!g_care || hmp_frame() % 10) return;
-  for (int i = 0; i < g_nany_last; i++) {
-    uint64_t obj = g_any_last[i].key;
+  // the horses drawn now, then those in the trailer and in this place, drawn or not
+  uint64_t objs[64 + 128];
+  int n = 0;
+  for (int i = 0; i < g_nany_last && n < 64; i++) objs[n++] = g_any_last[i].key;
+  int drawn = n;
+  n += game_care_animals(objs + n, 128);
+  for (int i = 0; i < n; i++) {
+    uint64_t obj = objs[i];
+    char kind[6];
+    if (i >= drawn && (!scan_read(obj + HORSE_NAME, kind, sizeof kind) || memcmp(kind, "Horse", 6)))
+      continue; // the trailer and places hold other animals too: horses only
     if (!obj || obj >> 63) continue; // map sprites have no object
     uint8_t f[4];
     int32_t age, max_age;

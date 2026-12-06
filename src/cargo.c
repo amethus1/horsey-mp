@@ -22,6 +22,7 @@
 #include "cargo.h"
 
 #include "game.h"
+#include "genes.h"
 #include "hmp.h"
 
 #include <stdio.h>
@@ -93,6 +94,8 @@ uintptr_t hmp_game_base(void); // hook.c
 #define AN_RECORD 0x1e8
 #define AN_AGE 0x1ec
 #define AN_MAX_AGE 0x1f0
+#define AN_GENES 0x2a0 // two copies of 240 genes, the second at +0xf0 (the load at +16394
+                       // unpacks them there: +160bc)
 #endif
 #define PACK_MAGIC 0x31414d48u // "HMA1"
 
@@ -321,8 +324,25 @@ int cargo_list(CargoAnimal *out, int max) {
     c->age = age >= 0 && age < 255 ? (uint8_t)age : 255;
     c->max_age = mx >= 0 && mx < 255 ? (uint8_t)mx : 255;
     if (!c->name[0]) snprintf(c->name, sizeof c->name, "%s", c->kind[0] ? c->kind : "animal");
+    uint8_t ga[GENES_N], gb[GENES_N];
+    if (genes_ready() && cargo_genes(a[i], ga, gb)) genes_card(ga, gb, c->genes);
   }
   return n;
+}
+
+bool cargo_genes(uint64_t animal, uint8_t copy_a[240], uint8_t copy_b[240]) {
+#if defined(AN_GENES)
+  uint8_t g[2 * GENES_N];
+  if (!cargo_ok() || !animal || !scan_read(animal + AN_GENES, g, sizeof g)) return false;
+  for (int i = 0; i < 2 * GENES_N; i++)
+    if (g[i] > 3) return false; // not genes
+  memcpy(copy_a, g, GENES_N);
+  memcpy(copy_b, g + GENES_N, GENES_N);
+  return true;
+#else
+  (void)animal, (void)copy_a, (void)copy_b;
+  return false;
+#endif
 }
 
 // ---------------------------------------------------------------- tools
@@ -521,3 +541,154 @@ bool cargo_unpack(const uint8_t *buf, int len, char name[16]) {
   hmp_log("cargo: %s is in the trailer now (record %d, %u bytes)", h.name, idx, h.len);
   return true;
 }
+
+// ---------------------------------------------------------------- locations
+
+// Where the player is, and taking them somewhere (Mac build only so far):
+//   game+0x254   the location they are in (i32): -1 the map, else an index into...
+//   game+0x448 -> the game's locations: an array of pointers (null: not in this
+//                 save), each a location object with its place on the map at +0xc
+//                 (x, y floats) and its name at +0x18 (std::string, "Race Track").
+//   +3b1a0       enter location (game, index, bool from the save): what the game
+//                 calls when the truck reaches a building on the map.
+// Its own instruction checks, so a different build turns off only this.
+#if defined(__aarch64__) && !defined(_WIN32)
+#define G_SCENE 0x254
+#define G_LOCS 0x448
+#define F_ENTER 0x3b1a0
+#define LOC_XY 0xc
+#define LOC_NAME 0x18
+#define LOC_ANIMALS 0x120 // vector<Animal*>: the animals there (as in the Trailer)
+#define LOCS_MAX 40 // the ids seen go up to 39
+static const struct {
+  uint32_t off, word;
+} k_scene_check[] = {
+    {0x3b1a0, 0xd10203ff}, // enter location: sub sp, sp, #0x80
+    {0x3b1b8, 0xf9422408}, // ... ldr x8, [x0, #0x448]: the locations
+    {0x3b46c, 0xb9025674}, // ... str w20, [x19, #0x254]: now in it
+    {0x16f64, 0xb9431660}, // the game object as cargo_ok knows it (money)
+};
+static int g_scene_ok = -1;
+
+static bool scene_ok(void) {
+  if (g_scene_ok >= 0) return g_scene_ok == 1;
+  uintptr_t b = hmp_game_base();
+  if (!b) return false;
+  g_scene_ok = 1;
+  for (size_t k = 0; g_scene_ok && k < sizeof k_scene_check / sizeof k_scene_check[0]; k++) {
+    uint32_t w = 0;
+    if (!scan_read(b + k_scene_check[k].off, &w, 4) || w != k_scene_check[k].word) {
+      hmp_log("scene: game build not recognised at +%x (%08x), no locations", k_scene_check[k].off, w);
+      g_scene_ok = 0;
+    }
+  }
+  return g_scene_ok == 1;
+}
+
+static uint64_t scene_loc(int id) {
+  if (id < 0 || id >= LOCS_MAX) return 0;
+  uint64_t g = rd64(at(GAME_G));
+  uint64_t arr = g ? rd64(g + G_LOCS) : 0;
+  return arr ? rd64(arr + 8 * (uint64_t)id) : 0;
+}
+
+int game_scene(void) {
+  if (!scene_ok()) return GAME_SCENE_UNKNOWN;
+  uint64_t g = rd64(at(GAME_G));
+  if (!g) return GAME_SCENE_UNKNOWN;
+  int32_t id = rd32(g + G_SCENE, GAME_SCENE_UNKNOWN - 1);
+  return id >= -1 && id < LOCS_MAX ? id : GAME_SCENE_UNKNOWN;
+}
+
+bool game_scene_name(int id, char *out, size_t n) {
+  if (!n) return false;
+  out[0] = 0;
+  uint64_t loc = scene_ok() ? scene_loc(id) : 0;
+  if (!loc) return false;
+  // libc++'s string: a long one has its top byte's high bit set and keeps a pointer
+  // and length; a short one keeps its bytes in place and its length in the last byte
+  uint8_t s[24];
+  if (!scan_read(loc + LOC_NAME, s, sizeof s)) return false;
+  char buf[48] = {0};
+  if (s[23] & 0x80) {
+    uint64_t p, len;
+    memcpy(&p, s, 8);
+    memcpy(&len, s + 8, 8);
+    if (len >= sizeof buf || !scan_read(p, buf, (size_t)len)) return false;
+    buf[len] = 0;
+  } else {
+    if (s[23] > 22) return false;
+    memcpy(buf, s, s[23]);
+    buf[s[23]] = 0;
+  }
+  for (char *c = buf; *c; c++)
+    if ((unsigned char)*c < 32 || (unsigned char)*c > 126) return false;
+  snprintf(out, n, "%s", buf);
+  return out[0] != 0;
+}
+
+bool game_scene_xy(int id, float *x, float *y) {
+  uint64_t loc = scene_ok() ? scene_loc(id) : 0;
+  float v[2];
+  if (!loc || !scan_read(loc + LOC_XY, v, sizeof v) || !(v[0] > 0) || !(v[1] > 0)) return false;
+  *x = v[0];
+  *y = v[1];
+  return true;
+}
+
+int game_scene_find(const char *name) {
+  char nm[48];
+  for (int id = 0; id < LOCS_MAX; id++)
+    if (game_scene_name(id, nm, sizeof nm) && !strcmp(nm, name)) return id;
+  return -1;
+}
+
+int game_care_animals(uint64_t *out, int max) {
+  int n = 0;
+  if (!scene_ok() || max <= 0) return 0;
+  uint64_t lists[2] = {rd64(at(G_TRAILER)) ? rd64(at(G_TRAILER)) + TR_ANIMALS : 0, 0};
+  int here = game_scene();
+  uint64_t loc = here >= 0 ? scene_loc(here) : 0;
+  if (loc) lists[1] = loc + LOC_ANIMALS;
+  for (int l = 0; l < 2; l++) {
+    uint64_t b = lists[l] ? rd64(lists[l]) : 0, e = lists[l] ? rd64(lists[l] + 8) : 0;
+    if (!b || e < b || (e - b) % 8 || (e - b) / 8 > 64) continue; // not a list we know
+    for (uint64_t p = b; p < e && n < max; p += 8) {
+      uint64_t a = rd64(p);
+      if (a) out[n++] = a;
+    }
+  }
+  return n;
+}
+
+bool game_enter_scene(int id) {
+  if (game_scene() != -1 || !scene_loc(id)) return false; // from the map, to a place it has
+  uint64_t g = rd64(at(GAME_G));
+  hmp_log("scene: entering location %d", id);
+  ((void (*)(uint64_t, int32_t, bool))at(F_ENTER))(g, id, false);
+  return true;
+}
+#else
+int game_scene(void) { return GAME_SCENE_UNKNOWN; }
+bool game_scene_name(int id, char *out, size_t n) {
+  (void)id;
+  if (n) out[0] = 0;
+  return false;
+}
+bool game_scene_xy(int id, float *x, float *y) {
+  (void)id, (void)x, (void)y;
+  return false;
+}
+int game_scene_find(const char *name) {
+  (void)name;
+  return -1;
+}
+int game_care_animals(uint64_t *out, int max) {
+  (void)out, (void)max;
+  return 0;
+}
+bool game_enter_scene(int id) {
+  (void)id;
+  return false;
+}
+#endif

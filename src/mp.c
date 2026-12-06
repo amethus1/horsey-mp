@@ -343,6 +343,8 @@ static void update_me(void) {
   g_me.placing = placing;
   g_me.where = L->on_map ? WHERE_MAP : !L->on_track ? WHERE_ELSEWHERE
                : L->course == COURSE_OLD ? WHERE_OLD : WHERE_TRACK;
+  int scene = game_scene();
+  if (scene < 0 || !game_scene_name(scene, g_me.place, sizeof g_me.place)) g_me.place[0] = 0;
   // my horses' names, ages and colours (kept while they race)
   if (lane_any(g_me.id) < 0 && L->on_track) {
     for (int k = 0; k < MY_MAX_HORSES; k++) {
@@ -353,6 +355,8 @@ static void update_me(void) {
       g_me.hmax[k] = ok && L->lane_max_age[lane] >= 0 && L->lane_max_age[lane] < 255 ? (uint8_t)L->lane_max_age[lane] : 255;
       const HorsePose *p = ok ? race_pose(lane) : NULL;
       if (p && p->valid) g_me.hcol[k] = p->cloth;
+      bool known = ok && genes_to_nibbles(L->lane_genes[lane], g_me.hgenes[k]);
+      g_me.hgenes_ok = (uint8_t)(known ? g_me.hgenes_ok | (1u << k) : g_me.hgenes_ok & ~(1u << k));
     }
   }
   int m = money_get();
@@ -379,6 +383,13 @@ static int g_travel = -1;   // place being travelled to
 static int64_t g_travel_ms; // when to drive in
 
 void travel_start(int i) {
+  // straight in through the game's own way into a place, where the build is known
+  static const char *const k_game_name[] = {"Race Track", "Old Abandoned Track"};
+  if (game_scene() == -1 && game_enter_scene(game_scene_find(k_game_name[i]))) {
+    hmp_log("mp: went into the %s", k_places[i].label);
+    g_travel = -1;
+    return;
+  }
   uint64_t a;
   if (!cargo_ok() || !scan_resolve(PATH_TRUCK_XY, &a)) {
     note("could not find your truck");
@@ -703,6 +714,7 @@ static void doing_of(const Info *p, char *out, size_t n) {
   else if (p->where == WHERE_OLD && p->nh) snprintf(out, n, "at the Old track, %d horse%s out", p->nh, p->nh == 1 ? "" : "s");
   else if (p->where == WHERE_OLD) snprintf(out, n, "at the Old track");
   else if (p->where == WHERE_TRACK) snprintf(out, n, "at the race track");
+  else if (p->place[0]) snprintf(out, n, "at %s", place_text(p->place));
   else snprintf(out, n, "off the map");
   if (on && lane_any(p->id) < 0 && p->bet > 0 && p->bet_on)
     snprintf(out + strlen(out), n - strlen(out), "%s$%d bet on race %u", out[0] ? ", " : "", p->bet, s->race_id);
@@ -906,6 +918,19 @@ bool mp_command(const char *cmd, const char *rest) {
       }
   } else if (!strcmp(sub, "start")) {
     g_start_request = true;
+  } else if (!strcmp(sub, "scene")) { // mp scene: log where I am and the game's locations
+    char nm[48];
+    int now = game_scene();
+    hmp_log("mp: scene %d", now);
+    for (int id = 0; id < 40; id++) {
+      float x, y;
+      if (game_scene_name(id, nm, sizeof nm) && game_scene_xy(id, &x, &y))
+        hmp_log("mp:   %2d %-24s %.0f,%.0f%s", id, nm, x, y, id == now ? "  <- here" : "");
+      else if (game_scene_name(id, nm, sizeof nm))
+        hmp_log("mp:   %2d %s (not on the map)%s", id, nm, id == now ? "  <- here" : "");
+    }
+  } else if (!strcmp(sub, "enter")) { // mp enter N: go into location N (from the map)
+    hmp_log("mp: enter %d: %s", atoi(arg), game_enter_scene(atoi(arg)) ? "done" : "not possible");
   } else if (!strcmp(sub, "go")) { // mp go track | old
     travel_start(!strcmp(arg, "old") ? 1 : 0);
   } else if (!strcmp(sub, "end")) { // host: end the race now, ranked as it stands

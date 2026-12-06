@@ -6,6 +6,7 @@
 
 #include "hmp.h"
 #include "cargo.h"
+#include "genes.h"
 #include "game.h"
 #include "map.h"
 #include "net.h"

@@ -32,7 +32,7 @@ int main(void) {
   struct {
     const char *name;
     void (*fn)(void);
-  } groups[] = {{"race", test_race}, {"map", test_map}, {"mp", test_mp}};
+  } groups[] = {{"race", test_race}, {"map", test_map}, {"mp", test_mp}, {"genes", test_genes}};
   for (size_t i = 0; i < sizeof groups / sizeof groups[0]; i++) {
     int before = t_failures, checks = t_checks;
     groups[i].fn();

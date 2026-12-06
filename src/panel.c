@@ -243,6 +243,27 @@ static float card_body(SDL_Renderer *r, const Entry *e, int ne, int lane, float 
     else
       ui_text(x, y, 8, C_DIM, "Age not known");
     y += 12;
+    // its genes, worked out as the game does: what stands out, as many as fit
+    uint8_t card[CARD_GENES];
+    genes_from_nibbles(p && en->h < MY_MAX_HORSES ? p->hgenes[en->h] : NULL, p && en->h < MY_MAX_HORSES && (p->hgenes_ok >> en->h & 1), card);
+    char tags[CARD_GENES][24], line[96] = "";
+    int nt = genes_ready() ? genes_traits(card, tags, CARD_GENES) : 0;
+    for (int i = 0; i < nt; i++) {
+      char next[96];
+      snprintf(next, sizeof next, "%s%s%s", line, i ? ", " : "", tags[i]);
+      if (ui_text_w(8, "Genes: ") + ui_text_w(8, next) > w) break;
+      snprintf(line, sizeof line, "%s", next);
+    }
+    if (line[0]) {
+      float gw = ui_text(x, y, 8, C_DIM, "Genes: ");
+      ui_text(x + gw, y, 8, C_INK, "%s", line);
+      if (ui_hover(x, y - 1, w, 11)) {
+        char all[200];
+        genes_line(card, all, sizeof all);
+        ui_tooltip("Its genes, as the game reads them: %s.", all);
+      }
+      y += 12;
+    }
   }
   const Rec *rc = rec_for(en->id, en->h, false);
   if (rc && rc->races) {
@@ -1137,6 +1158,11 @@ static float panel_race(float x, float y, float w) {
     if (p->racer) {
       const char *where = p->where == WHERE_MAP ? "on the map" : p->where == WHERE_OLD ? "at the old track, no horse out"
                           : p->where == WHERE_TRACK ? "at the race track, no horse entered" : "on the way";
+      if (p->where == WHERE_ELSEWHERE && p->place[0]) {
+        ui_text_fit(x + 12, y, 8, C_DIM, w - 12, "%.10s: at %s", p->name, place_text(p->place));
+        y += lh;
+        continue;
+      }
       ui_text_fit(x + 12, y, 8, C_DIM, w - 12, "%.10s: %s", p->name, where);
       y += lh;
     } else {

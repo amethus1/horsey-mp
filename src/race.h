@@ -87,6 +87,7 @@ typedef struct {
   // and the age it is too old to race at (-1 unknown)
   char lane_name[LOCAL_MAX_LANES][16];
   int lane_age[LOCAL_MAX_LANES], lane_max_age[LOCAL_MAX_LANES];
+  uint8_t lane_genes[LOCAL_MAX_LANES][16]; // racing genes (genes.h CARD_GENES), 0 not known
 } LocalRace;
 
 enum { COURSE_MAIN = 0, COURSE_OLD = 1 };

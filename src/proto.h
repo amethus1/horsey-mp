@@ -15,7 +15,7 @@
 
 enum { PH_LOBBY = 0, PH_COUNTDOWN, PH_RACING, PH_RESULTS };
 enum { PK_INFO = 1, PK_STATE, PK_PING, PK_PONG, PK_POSE, PK_BYE, PK_TRUCK, PK_CARGO, PK_ANIMAL, PK_GOT, PK_CHAT, PK_LOAN, PK_ACK };
-#define PROTO_VERSION 11 // players need the same mod version to see each other
+#define PROTO_VERSION 12 // players need the same mod version to see each other
 #define CHAT_LEN 96 // PK_CHAT: one line of text, ended by a 0
 
 // Messages that must arrive (PK_CHAT, PK_LOAN) start with this: who it is for (0 =
@@ -79,6 +79,9 @@ typedef struct __attribute__((packed)) {
   uint32_t trade_ok;   // the trade's hash when I pressed Accept, 0 = not accepted
   int16_t items[ITEMS]; // how many of each tool I have (-1 unknown)
   uint8_t pad3[2];
+  char place[20];       // the game's name for where they are ("Lasso-Mart"), "" the map
+  uint8_t hgenes[MY_MAX_HORSES][8]; // their horses' racing genes (genes.h, 4 bits each)
+  uint8_t hgenes_ok;    // bit k: hgenes[k] is known
 } Info;
 
 enum { TR_FREE = 0, TR_ASKED, TR_OPEN, TR_DONE, TR_OFF };
@@ -162,3 +165,6 @@ void info_clean(Info *p);
 void state_clean(State *s);
 // Who may send this (uses the session's roster, src/session.c).
 bool sender_ok(const Hdr *h, const NetAddr *from);
+
+// A place name from Info.place as it reads after "at" ("the Saloon", "Lasso-Mart").
+const char *place_text(const char *name);

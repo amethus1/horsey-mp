@@ -174,11 +174,13 @@ what is picked, its green for the main button). At the top, on every tab:
 **Race** (the usual tab):
 
 - **I want to: Race / Watch**, then *Horses: 1 2 3 4* at the old track and *Go to:
-  Old track / Race track* on the map.
+  Old track / Race track* on the map, which takes you straight in through the
+  game's own way into a place (as reaching it by truck does).
 - **See the line-up**: a view of every racer's horses on their start lines, live,
   as they are put out (all players see each other's). Click a horse (or its row in
   the panel) to inspect it: a card with the horse drawn large on a patch of track,
-  its name, owner, age (and the age it is too old to race at), its record in your
+  its name, owner, age (and the age it is too old to race at), its **genes** (what
+  stands out: *Speed x1.33, Long legs, Narcolepsy*; hover for all), its record in your
   record book (races, wins, top 3, best time), where it is now, the money on it and
   what it pays, *Back it* and *Trade with* its owner; **<** and **>** (or the arrow
   keys) go through the other horses. *Back to
@@ -230,7 +232,9 @@ view); with none open, the game gets it as usual.
 **On the map** you see the other players' trucks where they are, facing the way
 they drive, with a label: their name, and *driving*, *stopped*, *at the Old track,
 3 horses out*, *putting horses out*, *at the race track*, *racing in race 4*, a bet
-they have on the race, or *off the map*. A truck whose player has left the map stays
+they have on the race, or the place they are in, by the game's own name (*at
+Lasso-Mart*, *at the Saloon*, *at Bob's Farm*, *at home*). The line-up lists racers
+who are elsewhere the same way. A truck whose player has left the map stays
 where they left it, see-through. Players off screen get a label at the window's
 edge pointing their way, with how far they are in map tiles.
 
@@ -243,7 +247,8 @@ you give:
   have are listed, with how many),
 - **animals from your trailer**: one button per animal riding in it (horses, and any
   other kind the game lets you carry), up to 4 per trade. Hover a button to see its
-  kind and age.
+  kind, age and genes. The other side sees each animal you offer with its genes
+  under it (*Speed x1.00, Strong legs*), so the deal can be judged.
 
 Each animal you pick can be **given** or **lent** (*GIVE* in amber / *LEND* in teal
 under the buttons; their side shows *GIVEN* or *LENT TO YOU* the same way).
@@ -329,8 +334,9 @@ How racing works:
 
 **Horse care** (optional, for anyone, also without multiplayer): in the panel,
 *Keep horses: fed / rested / young*. While a switch is on, the mod keeps every horse
-the game draws (on the ranch, in the Paddock, at a track) from being hungry, tired or
-too old to race, so it can race again straight away. The game only lets a tired
+the game draws (on the ranch, in the Paddock, at a track), and every horse in the
+trailer and in the place you are in, drawn or not, from being hungry, tired or too
+old to race, so it can race again straight away. The game only lets a tired
 horse sleep, and sleeping is what moves its days on: turn *rested* off for a night.
 Without the panel: `HMP_CARE=all` (or `food,rest,age`) at launch, or the command
 `care all|none|food,rest,age`.
@@ -339,7 +345,8 @@ The same actions as commands (`tools/cmd.sh` or `HMP_SCRIPT`): `mp host [PORT]`,
 `mp join HOST:PORT`, `mp name NAME`, `mp race` (my own horse), `mp race LANE` (the
 game's horse in that lane), `mp horses N` (old track: horses to put out), `mp watch`,
 `mp bet NAME AMOUNT` (or `NAME#2` for a racer's second horse), `mp bet none`, `mp start`,
-`mp end`, `mp go track|old`, `mp autoenter 0|1`, `mp leave`, `mp relay HOST:PORT|none`,
+`mp end`, `mp go track|old`, `mp scene` (log where I am and the game's places),
+`mp enter N` (go into place N, from the map), `mp autoenter 0|1`, `mp leave`, `mp relay HOST:PORT|none`,
 `mp say TEXT`, `mp chat` (open the Say bar), `mp type TEXT|enter|escape|backspace|paste|selectall` (into the focused text box), `mp esc` (the Escape key), `mp move X Y`, `mp wheel DY`, `mp tab race|records|options [horses|bettors|loans|trades]`, `mp panel 0|1`, `mp lineup 0|1`, `mp view 0|1` (the race view on or off), `mp pick N` (inspect
 horse N on screen, 0 none), `mp options 0|1`. Trading: `mp trade NAME` (ask),
 `mp trade none`, `mp yes`, `mp no`, `mp offer CASH LASSOS`, `mp item I N` (offer N of
@@ -411,6 +418,16 @@ place labels, the bet ticket and so on (table below). A horse is a few hundred
 triangles: the mod copies them relative to the horse, so other players can draw it
 in their own lane. Each horse is told apart by the game's own object for it.
 
+**Places and genes** (Mac build; found with the scanner and by reading the game's
+code, `src/cargo.c` and `src/genes.h` have the details). The game object's +0x254 is
+the place you are in (-1 the map); +0x448 points at the game's places, each with its
+name ("Lasso-Mart") and spot on the map; the function that takes you into one when
+the truck reaches it can be called directly, and a place's animals are a list like
+the trailer's. An animal carries its 240 genes twice (two copies of 240 bytes), and
+the game works a gene out from the lower and higher of its two alleles, weighted by
+the gene's `m` in `genes.xml`. The mod reads `genes.xml` from the game's folder and
+does the same.
+
 | Files | What they do |
 |---|---|
 | `src/race.c` | reads the race screen: lanes, horses, finishes, buttons |
@@ -423,7 +440,8 @@ in their own lane. Each horse is told apart by the game's own object for it.
 | `src/view.c` | draws the shared race, and the UI toolkit (boxes, buttons, labels, text cut to fit, clipping, tooltips) |
 | `src/font.c` | the game's UI font: draws the mod's text and reads the game's name labels |
 | `src/map.c` | the other players' trucks on the map |
-| `src/cargo.c` | what is inside the truck: the trailer's animals and the tools, packing and rebuilding animals |
+| `src/cargo.c` | what is inside the truck: the trailer's animals and the tools, packing and rebuilding animals; the game's places (where you are, going in) |
+| `src/genes.c` | horse genes: reads the game's `genes.xml` at run time (never shipped) and works out what a horse's genes make of it, as the game does |
 | `src/net.c` | UDP sockets (BSD or Winsock), and the relay client |
 | `src/plat.c` | what the mod needs from macOS or Windows: clock, files, reading memory |
 | `tools/win/` | Windows: the launcher (`hmp_launch.c`), `SDL3.def`, the .bat, the CI test |

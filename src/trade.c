@@ -583,9 +583,12 @@ static float my_offer_rows(float x, float y, Offer *my) {
           }
       }
     }
-    if (ui_hover(bx, by, cwid, 14))
-      ui_tooltip("%s: %s, %d of %d days. Click to %s it.", c->name, c->kind[0] ? c->kind : "animal", c->age,
-                 c->max_age, slot >= 0 ? "take back" : "offer");
+    if (ui_hover(bx, by, cwid, 14)) {
+      char gl[160];
+      genes_line(c->genes, gl, sizeof gl);
+      ui_tooltip("%s: %s, %d of %d days.%s%s%s Click to %s.", c->name, c->kind[0] ? c->kind : "animal", c->age,
+                 c->max_age, gl[0] ? " Genes: " : "", gl, gl[0] ? "." : "", slot >= 0 ? "take it back" : "offer it");
+    }
   }
   int cols = g_my_ncargo > 6 ? 3 : 2;
   y += (float)((g_my_ncargo + cols - 1) / cols) * 16;
@@ -626,6 +629,13 @@ static float their_offer_rows(float x, float y, float w, const Offer *o, uint32_
       y += 12;
       float pw = ui_pill(x, y + 3, lent ? C_TEAL : C_AMBER, rgb(255, 255, 255), "%s", lent ? "LENT TO YOU" : "GIVEN");
       ui_text_fit(x + pw + 4, y + 3, 8, C_DIM, w - pw - 4, "%s, %d of %d days", c->kind[0] ? c->kind : "animal", c->age, c->max_age);
+      char gl[160];
+      genes_line(c->genes, gl, sizeof gl);
+      if (gl[0]) { // its genes, so the deal can be judged
+        y += 12;
+        ui_text_fit(x, y + 3, 8, C_INK, w, "%s", gl);
+        if (ui_hover(x, y + 1, w, 11)) ui_tooltip("Its genes, as the game reads them: %s.", gl);
+      }
     } else {
       ui_text(x, y + 3, 8, C_BLUE, "an animal");
     }
