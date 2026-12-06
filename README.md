@@ -64,6 +64,47 @@ tools/cmd.sh p1 quit
 
 The full command list is at the top of `src/hook.c` and `src/scan.c`.
 
+## Run it on Windows
+
+The mod also builds for Windows: a DLL (`hmp.dll`) and a launcher (`hmp_launch.exe`)
+that starts the game from your Steam install with the mod loaded. Nothing in the
+Steam folder is changed, and no dev copy is needed.
+
+**Get it:** download the `HorseyMP-windows` package from the latest run of the
+*tests* workflow (GitHub > Actions), or build it with MinGW-w64 on Linux, macOS or
+MSYS2:
+
+```bash
+./build-windows.sh          # -> build/windows/HorseyMP/ (and a .zip of it)
+```
+
+**Play:** copy the `HorseyMP` folder to the Windows PC and double-click
+`Play Horsey MP.bat`. The launcher finds the game in your Steam libraries (or set
+`HORSEY_GAME_EXE` to its .exe or folder), seeds `run\play\save\` with a copy of
+`%APPDATA%\CaptainGames\Horse\save1.dat`, starts the game paused, loads `hmp.dll`
+into it and lets it run. The same environment variables as `tools/launch.sh` work
+(`PLAY_AS`, `SEED`, `MUTE`, `WIN`, `HMP_*`, `FOREGROUND`). The log is
+`run\play\hook.log`. `relay.exe` is the relay server, for a Windows host.
+
+**What works on Windows:** everything the mod does on its own: the panel, hosting
+and joining (by address or room code), chat, the line-up and the shared race view
+of other players' horses, the record book. Windows and Mac players can share a
+session. **What does not, yet:** whatever reads or changes the game itself (your own
+race screen, entering horses, *Go to*, the map and trucks, money, bets, trading).
+Those use addresses inside the Apple-silicon game, and the Windows game is a
+different program: the mod switches them off there, as it does on an Intel Mac,
+rather than touch the wrong memory. Mapping them for the Windows build is the next
+step; the memory scanner (`scan`, `peek`, `watch`) and `dump` work on Windows for it.
+
+How it loads: `hmp_launch.exe` creates the game's process suspended and has it call
+`LoadLibraryW` on `hmp.dll`. By then Windows has loaded `SDL3.dll` and filled in the
+game's import table; `DllMain` points the game's entries for the hooked SDL
+functions at the mod's (the Windows counterpart of dyld interposing), and the mod
+starts at the first hooked call. Draw calls are traced with
+`RtlCaptureStackBackTrace`, since Windows code need not keep frame pointers.
+`tools/win/test/` holds a stand-in SDL3 "game" that CI starts through the launcher on
+a Windows runner, to check the whole path with SDL's own `SDL3.dll`.
+
 ## Race with friends
 
 Everyone runs their own copy of the game with the mod. One player hosts and the
@@ -338,7 +379,9 @@ in their own lane. Each horse is told apart by the game's own object for it.
 | `src/font.c` | the game's UI font: draws the mod's text and reads the game's name labels |
 | `src/map.c` | the other players' trucks on the map |
 | `src/cargo.c` | what is inside the truck: the trailer's animals and the tools, packing and rebuilding animals |
-| `src/net.c` | UDP sockets, and the relay client |
+| `src/net.c` | UDP sockets (BSD or Winsock), and the relay client |
+| `src/plat.c` | what the mod needs from macOS or Windows: clock, files, reading memory |
+| `tools/win/` | Windows: the launcher (`hmp_launch.c`), `SDL3.def`, the .bat, the CI test |
 | `tools/relay/relay.c` | the relay server: rooms with codes, passes packets on |
 | `tests/` | unit tests and fuzzing of the pure logic (`make test`) |
 

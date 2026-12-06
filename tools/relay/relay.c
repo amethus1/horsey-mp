@@ -8,6 +8,8 @@
 // Build and run (Linux or macOS):
 //   cc -O2 -o relay relay.c
 //   ./relay [PORT]          # default 47900; open this UDP port in the firewall
+// Windows (build-windows.sh makes relay.exe):
+//   x86_64-w64-mingw32-gcc -O2 -o relay.exe relay.c -lws2_32
 // Players set HMP_RELAY=your.server:47900 (or relay= in mp.cfg, see the README).
 //
 // Packet: RelayHdr, then the payload for RL_DATA.
@@ -15,17 +17,34 @@
 //   RL_JOIN code    player -> relay: put me in this room -> RL_JOIN_OK tag | RL_ERR
 //   RL_DATA tag     to the relay: for member <tag>; from the relay: from member <tag>
 //   RL_KEEP         keeps a quiet member in its room (silent for 30 s: out)
-#include <arpa/inet.h>
+#ifdef _WIN32
+#define _CRT_RAND_S // rand_s
+#endif
 #include <errno.h>
-#include <fcntl.h>
-#include <netinet/in.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
 #include <time.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <mswsock.h>
+#ifndef SIO_UDP_CONNRESET
+#define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
+#endif
+typedef SOCKET sock_t;
+#define BAD_SOCK INVALID_SOCKET
+#else
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <sys/socket.h>
 #include <unistd.h>
+typedef int sock_t;
+#define BAD_SOCK (-1)
+#endif
 
 #define RELAY_MAGIC 0x4c524d48u // "HMRL"
 enum { RL_REG = 1, RL_REG_OK, RL_JOIN, RL_JOIN_OK, RL_ERR, RL_DATA, RL_KEEP };
@@ -56,13 +75,17 @@ typedef struct {
 } Room;
 
 static Room g_room[ROOMS];
-static int g_sock;
+static sock_t g_sock;
 static int64_t g_now;
 
 static int64_t mono_ms(void) {
+#ifdef _WIN32
+  return (int64_t)GetTickCount64();
+#else
   struct timespec ts;
   clock_gettime(CLOCK_MONOTONIC, &ts);
   return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+#endif
 }
 
 static int same(const struct sockaddr_in *a, const struct sockaddr_in *b) {
@@ -72,7 +95,7 @@ static int same(const struct sockaddr_in *a, const struct sockaddr_in *b) {
 static void reply(const struct sockaddr_in *to, uint8_t op, uint8_t err, uint16_t tag, const char *code) {
   RelayHdr h = {RELAY_MAGIC, op, err, tag, {0}};
   if (code) memcpy(h.code, code, 4);
-  sendto(g_sock, &h, sizeof h, 0, (const struct sockaddr *)to, sizeof *to);
+  sendto(g_sock, (const char *)&h, sizeof h, 0, (const struct sockaddr *)to, sizeof *to);
 }
 
 static Room *find_code(const char *code) {
@@ -97,9 +120,14 @@ static Room *find_member(const struct sockaddr_in *a, int *tag) {
 static void random_code(char out[4]) {
   static const char k[] = "ABCDEFGHJKLMNPQRSTUVWXYZ"; // no I or O
   uint32_t v = 0;
+#ifdef _WIN32
+  unsigned int r = 0;
+  v = rand_s(&r) == 0 ? (uint32_t)r : (uint32_t)rand() ^ (uint32_t)g_now;
+#else
   FILE *f = fopen("/dev/urandom", "rb");
   if (!f || fread(&v, sizeof v, 1, f) != 1) v = (uint32_t)rand() ^ (uint32_t)g_now;
   if (f) fclose(f);
+#endif
   for (int i = 0; i < 4; i++) {
     out[i] = k[v % 24];
     v /= 24;
@@ -172,7 +200,7 @@ static void on_packet(const struct sockaddr_in *from, uint8_t *buf, int n) {
     if (!rm || h.tag >= MEMBERS || !rm->m[h.tag].used || h.tag == tag) return;
     RelayHdr out = {RELAY_MAGIC, RL_DATA, 0, (uint16_t)tag, {0}};
     memcpy(buf, &out, sizeof out);
-    sendto(g_sock, buf, (size_t)n, 0, (const struct sockaddr *)&rm->m[h.tag].addr, sizeof rm->m[h.tag].addr);
+    sendto(g_sock, (const char *)buf, n, 0, (const struct sockaddr *)&rm->m[h.tag].addr, sizeof rm->m[h.tag].addr);
     return;
   }
   default: // RL_KEEP: the time stamp above is all it does
@@ -182,8 +210,15 @@ static void on_packet(const struct sockaddr_in *from, uint8_t *buf, int n) {
 
 int main(int argc, char **argv) {
   int port = argc > 1 ? atoi(argv[1]) : 47900;
+#ifdef _WIN32
+  WSADATA wsa;
+  if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+    fprintf(stderr, "WSAStartup failed\n");
+    return 1;
+  }
+#endif
   g_sock = socket(AF_INET, SOCK_DGRAM, 0);
-  if (g_sock < 0) {
+  if (g_sock == BAD_SOCK) {
     perror("socket");
     return 1;
   }
@@ -196,16 +231,26 @@ int main(int argc, char **argv) {
     perror("bind");
     return 1;
   }
+#ifdef _WIN32
+  DWORD tv = 1000; // wake once a second to close quiet rooms
+  setsockopt(g_sock, SOL_SOCKET, SO_RCVTIMEO, (const char *)&tv, sizeof tv);
+  // a member who left shows up as an error on the next receive: not one here
+  BOOL off = FALSE;
+  DWORD got = 0;
+  WSAIoctl(g_sock, SIO_UDP_CONNRESET, &off, sizeof off, NULL, 0, &got, NULL, NULL);
+  setvbuf(stdout, NULL, _IONBF, 0); // Windows has no line buffering
+#else
   struct timeval tv = {1, 0}; // wake once a second to close quiet rooms
   setsockopt(g_sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
   setvbuf(stdout, NULL, _IOLBF, 0);
+#endif
   printf("Horsey MP relay on UDP port %d\n", port);
   static uint8_t buf[MAX_PACKET + 64];
   int64_t last_expire = 0;
   for (;;) {
     struct sockaddr_in from;
     socklen_t fl = sizeof from;
-    ssize_t n = recvfrom(g_sock, buf, sizeof buf, 0, (struct sockaddr *)&from, &fl);
+    int n = (int)recvfrom(g_sock, (char *)buf, (int)sizeof buf, 0, (struct sockaddr *)&from, &fl);
     g_now = mono_ms();
     if (n > 0) on_packet(&from, buf, (int)n);
     if (g_now - last_expire > 1000) {

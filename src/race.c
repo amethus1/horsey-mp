@@ -71,6 +71,12 @@ uintptr_t hmp_game_base(void);                // hook.c
 static int g_build_ok = -1; // -1 unknown, 0 unsupported build, 1 ok
 
 static bool race_check_build(void) {
+#if !defined(__aarch64__)
+  // the offsets are the Apple-silicon game's: off on every other build (Windows, Intel)
+  if (g_build_ok < 0) hmp_log("race: the race offsets are for the Apple-silicon game; racing is off");
+  g_build_ok = 0;
+  return false;
+#endif
   if (g_build_ok >= 0) return g_build_ok == 1;
   uintptr_t base = hmp_game_base();
   if (!base) return false;

@@ -2,7 +2,9 @@
 // Horsey Game (made by tools/make_dev_copy.sh, started by tools/launch.sh).
 //
 // The game is a native SDL3 program, so instead of patching its code we replace
-// a few SDL3 functions it imports (dyld interposing). That gives us:
+// a few SDL3 functions it imports (dyld interposing on macOS; on Windows the
+// launcher, tools/win/hmp_launch.c, loads this DLL into the game and we point the
+// game's import table entries for those functions at ours). That gives us:
 //   - its save folder (SDL_GetPrefPath), redirected to a private profile so the
 //     real save is never touched and two copies can run on one Mac;
 //   - every frame (SDL_RenderPresent), where we draw our overlay and screenshots;
@@ -28,20 +30,30 @@
 #include "hmp.h"
 #include "mp.h"
 #include "map.h"
+#include "plat.h"
 #include "race.h"
 #include "sdl_min.h"
 
 #include <ctype.h>
-#include <mach-o/dyld.h>
-#include <mach-o/loader.h>
-#include <pthread.h>
 #include <errno.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <time.h>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <process.h>
+// Windows: the hooks are listed in a table at the end of this file instead, and
+// the mod starts at the first hooked call (not while the DLL is being loaded).
+#define DYLD_INTERPOSE(replacement, replacee)
+static void hmp_ensure_loaded(void);
+#define HOOK_ENTRY() hmp_ensure_loaded()
+#else
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
+#include <pthread.h>
 #include <unistd.h>
 
 #define DYLD_INTERPOSE(replacement, replacee)                                          \
@@ -50,6 +62,8 @@
     const void *e;                                                                     \
   } interpose_##replacee __attribute__((section("__DATA,__interpose"))) = {            \
       (const void *)(unsigned long)&replacement, (const void *)(unsigned long)&replacee};
+#define HOOK_ENTRY() ((void)0)
+#endif
 
 // ---------------------------------------------------------------- state
 
@@ -58,7 +72,7 @@ static char g_home[1024];
 static char g_profile[1024];
 static int g_overlay = 1;
 static int g_input_log = 1;
-static struct timespec g_start;
+static uint64_t g_start_ns;
 
 static SDL_Renderer *g_renderer;
 static Uint32 g_window_id;
@@ -87,11 +101,7 @@ static bool g_shot_with_overlay;
 
 // ---------------------------------------------------------------- utilities
 
-static double elapsed(void) {
-  struct timespec now;
-  clock_gettime(CLOCK_MONOTONIC, &now);
-  return (double)(now.tv_sec - g_start.tv_sec) + (double)(now.tv_nsec - g_start.tv_nsec) / 1e9;
-}
+static double elapsed(void) { return (double)(plat_mono_ns() - g_start_ns) / 1e9; }
 
 void hmp_log(const char *fmt, ...) {
   if (!g_log) return;
@@ -110,13 +120,14 @@ static void mkdirs(const char *path) {
   char buf[1024];
   snprintf(buf, sizeof buf, "%s", path);
   for (char *p = buf + 1; *p; p++) {
-    if (*p == '/') {
+    if (plat_is_sep(*p) && p[-1] != ':') { // not "C:" itself
+      char c = *p;
       *p = 0;
-      mkdir(buf, 0755);
-      *p = '/';
+      plat_mkdir(buf);
+      *p = c;
     }
   }
-  mkdir(buf, 0755);
+  plat_mkdir(buf);
 }
 
 static void path_in_home(char *out, size_t n, const char *name) {
@@ -132,7 +143,7 @@ static void write_file_atomic(const char *name, const char *text) {
   if (!f) return;
   fputs(text, f);
   fclose(f);
-  rename(tmp, path);
+  plat_replace(tmp, path);
 }
 
 static void rect_str(char *out, size_t n, const SDL_FRect *r) {
@@ -362,6 +373,15 @@ static char *g_script[SCRIPT_CAP];
 static int g_script_n;
 static Uint64 g_wait_frame, g_wait_ns;
 
+// strndup, which Windows lacks.
+static char *copy_text(const char *p, size_t n) {
+  char *s = malloc(n + 1);
+  if (!s) return NULL;
+  memcpy(s, p, n);
+  s[n] = 0;
+  return s;
+}
+
 static void script_add_text(const char *text) {
   const char *p = text;
   while (*p) {
@@ -371,7 +391,7 @@ static void script_add_text(const char *text) {
     const char *e2 = end;
     while (e2 > p && isspace((unsigned char)e2[-1])) e2--;
     if (e2 > p && *p != '#') {
-      if (g_script_n < SCRIPT_CAP) g_script[g_script_n++] = strndup(p, (size_t)(e2 - p));
+      if (g_script_n < SCRIPT_CAP) g_script[g_script_n++] = copy_text(p, (size_t)(e2 - p));
       else hmp_log("script full, dropping: %.*s", (int)(e2 - p), p);
     }
     p = *end ? end + 1 : end;
@@ -539,7 +559,7 @@ static void poll_cmd_file(void) {
   size_t n = fread(buf, 1, sizeof buf - 1, f);
   buf[n] = 0;
   fclose(f);
-  unlink(path);
+  plat_unlink(path);
   script_add_text(buf);
 }
 
@@ -559,8 +579,22 @@ static void take_shot(SDL_Renderer *r, const char *name) {
   }
   char path[1200];
   snprintf(path, sizeof path, "%s/shots/%s.png", g_home, name);
+#ifdef _WIN32
+  // SDL_SavePNG is new in SDL 3.4: looked up, so that the mod still loads with an
+  // older SDL3.dll (which saves a .bmp instead).
+  typedef bool (*SaveFn)(SDL_Surface *, const char *);
+  HMODULE sdl = GetModuleHandleA("SDL3.dll");
+  SaveFn save = sdl ? (SaveFn)(void (*)(void))GetProcAddress(sdl, "SDL_SavePNG") : NULL;
+  if (!save && sdl) {
+    save = (SaveFn)(void (*)(void))GetProcAddress(sdl, "SDL_SaveBMP");
+    snprintf(path, sizeof path, "%s/shots/%s.bmp", g_home, name);
+  }
+  if (save && save(out, path)) hmp_log("shot %s (%dx%d)", path, out->w, out->h);
+  else hmp_log("shot %s failed: %s", path, save ? SDL_GetError() : "no SDL_SavePNG");
+#else
   if (SDL_SavePNG(out, path)) hmp_log("shot %s (%dx%d)", path, out->w, out->h);
   else hmp_log("shot %s failed: %s", path, SDL_GetError());
+#endif
   if (out != s) SDL_DestroySurface(out);
   SDL_DestroySurface(s);
 }
@@ -621,6 +655,7 @@ static void write_status(void) {
 }
 
 static bool hmp_RenderPresent(SDL_Renderer *r) {
+  HOOK_ENTRY();
   if (!g_renderer) g_renderer = r;
   if (r == g_renderer) {
     if (!g_window_id) {
@@ -706,6 +741,29 @@ DYLD_INTERPOSE(hmp_RenderPresent, SDL_RenderPresent)
 // image's header, like the addresses in scan.c ("Crispr+OFFSET").
 static uintptr_t g_game_base, g_game_lo, g_game_hi;
 
+#ifdef _WIN32
+// The game's .exe: its image base, and its code (the executable sections).
+static void game_text_range(void) {
+  const uint8_t *h = (const uint8_t *)GetModuleHandleW(NULL);
+  if (!h) return;
+  const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)h;
+  if (dos->e_magic != IMAGE_DOS_SIGNATURE) return;
+  const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS *)(h + dos->e_lfanew);
+  if (nt->Signature != IMAGE_NT_SIGNATURE) return;
+  const IMAGE_SECTION_HEADER *sec = IMAGE_FIRST_SECTION(nt);
+  uintptr_t lo = 0, hi = 0;
+  for (int i = 0; i < nt->FileHeader.NumberOfSections; i++) {
+    if (!(sec[i].Characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
+    uintptr_t s0 = (uintptr_t)h + sec[i].VirtualAddress;
+    uintptr_t s1 = s0 + sec[i].Misc.VirtualSize;
+    if (!lo || s0 < lo) lo = s0;
+    if (s1 > hi) hi = s1;
+  }
+  g_game_lo = lo;
+  g_game_hi = hi;
+  g_game_base = (uintptr_t)h;
+}
+#else
 static void game_text_range(void) {
   // Inserted libraries (this mod) can come before the game in dyld's list.
   const struct mach_header_64 *h = NULL;
@@ -733,6 +791,7 @@ static void game_text_range(void) {
   }
   g_game_base = (uintptr_t)h;
 }
+#endif
 
 uintptr_t hmp_game_base(void) {
   if (!g_game_hi) game_text_range();
@@ -758,6 +817,21 @@ __attribute__((noinline)) int hmp_game_frames(uint32_t *out, uintptr_t *fp_out, 
     if (fp_out) memcpy(fp_out, g_walk.fp, sizeof fp_out[0] * (size_t)n);
     return n;
   }
+#ifdef _WIN32
+  // x64 Windows code need not keep frame pointers: the system unwinds the stack from
+  // the unwind tables instead. There is no frame record to hand out (fp 0).
+  void *frames[32];
+  int got = (int)RtlCaptureStackBackTrace(1, 32, frames, NULL);
+  int n = 0;
+  for (int i = 0; i < got && n < max; i++) {
+    uintptr_t ra = (uintptr_t)frames[i];
+    if (ra >= g_game_lo && ra < g_game_hi) {
+      if (fp_out) fp_out[n] = 0;
+      out[n++] = (uint32_t)(ra - g_game_base);
+    }
+  }
+  return n;
+#else
   // the stack's bounds: asked once per thread (draws come from the main thread)
   static pthread_t s_thread;
   static uintptr_t s_top, s_bottom;
@@ -785,12 +859,14 @@ __attribute__((noinline)) int hmp_game_frames(uint32_t *out, uintptr_t *fp_out, 
     fp = next;
   }
   return n;
+#endif
 }
 
 int hmp_game_callers(uint32_t *out, int max) { return hmp_game_frames(out, NULL, max); }
 
 static bool hmp_RenderTexture(SDL_Renderer *r, SDL_Texture *t, const SDL_FRect *src,
                               const SDL_FRect *dst) {
+  HOOK_ENTRY();
   g_n_tex++;
   bool hide = race_on_texture();
   if (g_dump) {
@@ -808,6 +884,7 @@ static bool hmp_RenderGeometryRaw(SDL_Renderer *r, SDL_Texture *t, const float *
                                   int xy_stride, const SDL_FColor *color, int color_stride,
                                   const float *uv, int uv_stride, int num_vertices,
                                   const void *indices, int num_indices, int size_indices) {
+  HOOK_ENTRY();
   if (g_n_geo == 0 && xy && num_vertices > 0) {
     g_first_x = xy[0];
     g_first_y = xy[1];
@@ -864,12 +941,14 @@ static bool hmp_RenderGeometryRaw(SDL_Renderer *r, SDL_Texture *t, const float *
 DYLD_INTERPOSE(hmp_RenderGeometryRaw, SDL_RenderGeometryRaw)
 
 static bool hmp_SetRenderTarget(SDL_Renderer *r, SDL_Texture *t) {
+  HOOK_ENTRY();
   if (g_dump) fprintf(g_dump, "R target=%d %dx%d\n", tex_id(t), t ? t->w : 0, t ? t->h : 0);
   return SDL_SetRenderTarget(r, t);
 }
 DYLD_INTERPOSE(hmp_SetRenderTarget, SDL_SetRenderTarget)
 
 static bool hmp_RenderClear(SDL_Renderer *r) {
+  HOOK_ENTRY();
   if (g_dump) {
     Uint8 cr, cg, cb, ca;
     SDL_GetRenderDrawColor(r, &cr, &cg, &cb, &ca);
@@ -882,6 +961,7 @@ DYLD_INTERPOSE(hmp_RenderClear, SDL_RenderClear)
 // ---------------------------------------------------------------- textures / renderer
 
 static SDL_Texture *hmp_CreateTexture(SDL_Renderer *r, Uint32 format, int access, int w, int h) {
+  HOOK_ENTRY();
   SDL_Texture *t = SDL_CreateTexture(r, format, access, w, h);
   TexInfo *e = tex_find(t, true);
   hmp_log("texture #%d created %dx%d format=%08x access=%d", e ? e->id : -1, w, h, format, access);
@@ -890,6 +970,7 @@ static SDL_Texture *hmp_CreateTexture(SDL_Renderer *r, Uint32 format, int access
 DYLD_INTERPOSE(hmp_CreateTexture, SDL_CreateTexture)
 
 static SDL_Texture *hmp_CreateTextureFromSurface(SDL_Renderer *r, SDL_Surface *s) {
+  HOOK_ENTRY();
   SDL_Texture *t = SDL_CreateTextureFromSurface(r, s);
   TexInfo *e = tex_find(t, true);
   if (e) e->hash = hash_surface(s);
@@ -900,6 +981,7 @@ static SDL_Texture *hmp_CreateTextureFromSurface(SDL_Renderer *r, SDL_Surface *s
 DYLD_INTERPOSE(hmp_CreateTextureFromSurface, SDL_CreateTextureFromSurface)
 
 static SDL_Renderer *hmp_CreateRenderer(SDL_Window *w, const char *name) {
+  HOOK_ENTRY();
   SDL_Renderer *r = SDL_CreateRenderer(w, name);
   hmp_log("CreateRenderer(%s) -> %p (%s)", name ? name : "default", (void *)r,
         r ? SDL_GetRendererName(r) : SDL_GetError());
@@ -912,6 +994,7 @@ DYLD_INTERPOSE(hmp_CreateRenderer, SDL_CreateRenderer)
 // ---------------------------------------------------------------- save folder
 
 static char *hmp_GetPrefPath(const char *org, const char *app) {
+  HOOK_ENTRY();
   if (!g_profile[0]) {
     char *p = SDL_GetPrefPath(org, app);
     hmp_log("GetPrefPath(%s, %s) -> %s (NOT redirected: HMP_PROFILE unset)", org, app,
@@ -923,8 +1006,12 @@ static char *hmp_GetPrefPath(const char *org, const char *app) {
   char *s = SDL_malloc(n + 2); // the game frees this with SDL_free
   if (!s) return NULL;
   memcpy(s, g_profile, n + 1);
-  if (n == 0 || s[n - 1] != '/') {
+  if (n == 0 || !plat_is_sep(s[n - 1])) {
+#ifdef _WIN32
+    s[n] = '\\';
+#else
     s[n] = '/';
+#endif
     s[n + 1] = 0;
   }
   hmp_log("GetPrefPath(%s, %s) -> %s", org, app, s);
@@ -997,6 +1084,7 @@ static void track_input(const SDL_Event *e) {
 }
 
 static bool hmp_PollEvent(SDL_Event *e) {
+  HOOK_ENTRY();
   SDL_Event *out = e;
   if (!e) { // the game only asks whether an event is waiting
     for (int i = 0; i < g_pend_n; i++)
@@ -1020,13 +1108,17 @@ DYLD_INTERPOSE(hmp_PollEvent, SDL_PollEvent)
 
 // ---------------------------------------------------------------- load / unload
 
+#ifdef _WIN32
+static void hmp_load(void) {
+#else
 __attribute__((constructor)) static void hmp_load(void) {
-  clock_gettime(CLOCK_MONOTONIC, &g_start);
+#endif
+  g_start_ns = plat_mono_ns();
   const char *home = getenv("HMP_HOME");
   if (home && *home) snprintf(g_home, sizeof g_home, "%s", home);
-  else if (!getcwd(g_home, sizeof g_home)) snprintf(g_home, sizeof g_home, "/tmp");
+  else if (!plat_getcwd(g_home, sizeof g_home)) snprintf(g_home, sizeof g_home, ".");
   size_t n = strlen(g_home);
-  while (n > 1 && g_home[n - 1] == '/') g_home[--n] = 0;
+  while (n > 1 && plat_is_sep(g_home[n - 1]) && g_home[n - 2] != ':') g_home[--n] = 0;
 
   char dir[1100];
   snprintf(dir, sizeof dir, "%s/shots", g_home);
@@ -1045,7 +1137,7 @@ __attribute__((constructor)) static void hmp_load(void) {
   const char *il = getenv("HMP_INPUT_LOG");
   if (il) g_input_log = atoi(il);
 
-  hmp_log("Horsey MP hook loaded into pid %d", (int)getpid());
+  hmp_log("Horsey MP hook loaded into pid %d", plat_getpid());
   hmp_log("home %s", g_home);
   hmp_log("save folder %s", g_profile[0] ? g_profile : "(game default)");
   const char *script = getenv("HMP_SCRIPT");
@@ -1056,7 +1148,7 @@ __attribute__((constructor)) static void hmp_load(void) {
   // A stale command file from an earlier run must not replay.
   char cmd[1100];
   path_in_home(cmd, sizeof cmd, "cmd");
-  unlink(cmd);
+  plat_unlink(cmd);
   write_file_atomic("mark", "");
   const char *care = getenv("HMP_CARE");
   if (care && *care) race_set_care(race_care_parse(care));
@@ -1075,16 +1167,138 @@ static void hmp_unload_now(void) {
   g_log = NULL;
 }
 
+#ifndef _WIN32
 __attribute__((destructor)) static void hmp_unload(void) { hmp_unload_now(); }
+#endif
 
 // The game returns from main right after SDL_Quit (it has saved by then), and C++
 // then tears down its globals. One of them (a list, Crispr+92a88) sometimes crashes
 // there, and macOS then asks at the next start whether to reopen the game's windows,
 // which holds the game at its first frame. So: SDL's own shutdown, ours, and out.
+// (Windows has no such question, and the Windows build is not checked for when it
+// saves, so there the game goes on to finish as usual.)
 static void hmp_Quit(void) {
+  HOOK_ENTRY();
   SDL_Quit();
   hmp_unload_now();
   fflush(NULL);
+#ifndef _WIN32
   _exit(0);
+#endif
 }
 DYLD_INTERPOSE(hmp_Quit, SDL_Quit)
+
+#ifdef _WIN32
+// ---------------------------------------------------------------- Windows: the hooks
+//
+// tools/win/hmp_launch.c starts the game suspended and loads this DLL into it before
+// its first instruction runs. By then the system has loaded SDL3.dll and filled in
+// the game's import table, so DllMain points the game's entries for the functions
+// above at ours. Our own calls go to SDL3.dll through our own import table, which
+// stays as it is, just as dyld interposing leaves the interposing library alone.
+
+static const struct {
+  const char *name;
+  void *hook;
+} k_hooks[] = {
+    {"SDL_RenderPresent", (void *)hmp_RenderPresent},
+    {"SDL_RenderTexture", (void *)hmp_RenderTexture},
+    {"SDL_RenderGeometryRaw", (void *)hmp_RenderGeometryRaw},
+    {"SDL_SetRenderTarget", (void *)hmp_SetRenderTarget},
+    {"SDL_RenderClear", (void *)hmp_RenderClear},
+    {"SDL_CreateTexture", (void *)hmp_CreateTexture},
+    {"SDL_CreateTextureFromSurface", (void *)hmp_CreateTextureFromSurface},
+    {"SDL_CreateRenderer", (void *)hmp_CreateRenderer},
+    {"SDL_GetPrefPath", (void *)hmp_GetPrefPath},
+    {"SDL_PollEvent", (void *)hmp_PollEvent},
+    {"SDL_Quit", (void *)hmp_Quit},
+};
+#define N_HOOKS (sizeof k_hooks / sizeof k_hooks[0])
+
+static HMODULE g_self;
+static char g_hook_report[512]; // logged once the log is open
+
+// Points the import table entries of one module that hold a hooked SDL3 function at
+// our hook. Returns how many it changed.
+static int patch_module(HMODULE mod, HMODULE sdl, void *const real[N_HOOKS]) {
+  const uint8_t *b = (const uint8_t *)mod;
+  const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)b;
+  if (dos->e_magic != IMAGE_DOS_SIGNATURE) return 0;
+  const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS *)(b + dos->e_lfanew);
+  if (nt->Signature != IMAGE_NT_SIGNATURE) return 0;
+  const IMAGE_DATA_DIRECTORY *dir = &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+  if (!dir->VirtualAddress || !dir->Size) return 0;
+  int changed = 0;
+  for (const IMAGE_IMPORT_DESCRIPTOR *d = (const IMAGE_IMPORT_DESCRIPTOR *)(b + dir->VirtualAddress);
+       d->Name; d++) {
+    // only what the module imports from SDL3.dll (by its handle: the name may differ)
+    HMODULE from = GetModuleHandleA((const char *)(b + d->Name));
+    if (from != sdl) continue;
+    for (IMAGE_THUNK_DATA *t = (IMAGE_THUNK_DATA *)(b + d->FirstThunk); t->u1.Function; t++) {
+      for (size_t k = 0; k < N_HOOKS; k++) {
+        if (!real[k] || (void *)(uintptr_t)t->u1.Function != real[k]) continue;
+        DWORD old;
+        if (VirtualProtect(&t->u1.Function, sizeof t->u1.Function, PAGE_READWRITE, &old)) {
+          t->u1.Function = (ULONG_PTR)k_hooks[k].hook;
+          VirtualProtect(&t->u1.Function, sizeof t->u1.Function, old, &old);
+          changed++;
+        }
+        break;
+      }
+    }
+  }
+  return changed;
+}
+
+// Every module that imports SDL3.dll (the game, and any helper library of its own)
+// except SDL3 itself and this mod.
+static void install_hooks(void) {
+  HMODULE sdl = GetModuleHandleA("SDL3.dll");
+  if (!sdl) {
+    snprintf(g_hook_report, sizeof g_hook_report, "SDL3.dll is not loaded: no hooks");
+    return;
+  }
+  void *real[N_HOOKS];
+  for (size_t k = 0; k < N_HOOKS; k++)
+    real[k] = (void *)(uintptr_t)GetProcAddress(sdl, k_hooks[k].name);
+  HMODULE mods[1024];
+  DWORD bytes = 0;
+  int total = 0, in_game = 0;
+  typedef BOOL(WINAPI * EnumFn)(HANDLE, HMODULE *, DWORD, LPDWORD);
+  EnumFn enum_mods = (EnumFn)(void (*)(void))GetProcAddress(GetModuleHandleA("kernel32.dll"),
+                                                            "K32EnumProcessModules");
+  if (!enum_mods || !enum_mods(GetCurrentProcess(), mods, sizeof mods, &bytes)) {
+    mods[0] = GetModuleHandleW(NULL);
+    bytes = sizeof mods[0];
+  }
+  for (DWORD i = 0; i < bytes / sizeof mods[0] && i < 1024; i++) {
+    if (mods[i] == sdl || mods[i] == g_self) continue;
+    int c = patch_module(mods[i], sdl, real);
+    total += c;
+    if (mods[i] == GetModuleHandleW(NULL)) in_game = c;
+  }
+  snprintf(g_hook_report, sizeof g_hook_report,
+           "import table: %d hook%s in the game, %d in all (of %d functions)", in_game,
+           in_game == 1 ? "" : "s", total, (int)N_HOOKS);
+}
+
+static void hmp_ensure_loaded(void) {
+  static bool s_loaded;
+  if (s_loaded) return;
+  s_loaded = true;
+  hmp_load();
+  if (g_hook_report[0]) hmp_log("%s", g_hook_report);
+}
+
+BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved) {
+  (void)reserved;
+  if (reason == DLL_PROCESS_ATTACH) {
+    g_self = inst;
+    DisableThreadLibraryCalls(inst);
+    install_hooks();
+  } else if (reason == DLL_PROCESS_DETACH && g_log) {
+    fflush(g_log); // the game ended without SDL_Quit: keep the log, touch nothing else
+  }
+  return TRUE;
+}
+#endif

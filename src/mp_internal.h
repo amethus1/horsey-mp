@@ -8,6 +8,7 @@
 #include "cargo.h"
 #include "map.h"
 #include "net.h"
+#include "plat.h"
 #include "race.h"
 #include "view.h"
 
@@ -200,7 +201,7 @@ extern float g_trade_x0, g_trade_y0, g_trade_x1, g_trade_y1;
 const Trade *my_trade(void);
 void trade_start(uint32_t with);
 void trade_stop(void);
-void trade_say(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+void trade_say(const char *fmt, ...) HMP_PRINTF(1, 2);
 extern CargoAnimal g_my_cargo[CARGO_MAX];
 extern int g_my_ncargo;
 void on_cargo(uint32_t from, const uint8_t *body, int len);

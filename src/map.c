@@ -93,6 +93,13 @@ static float g_mx = -1, g_my = -1;  // the mouse, output px
 static double ms_now(void) { return (double)SDL_GetTicksNS() / 1e6; }
 
 static bool build_ok(void) {
+#if !defined(__aarch64__)
+  // the offsets are the Apple-silicon game's (one instruction is checked, which other
+  // builds' code could match by chance): off on every other build
+  if (g_ok < 0) hmp_log("map: the map offsets are for the Apple-silicon game, no trucks on the map");
+  g_ok = 0;
+  return false;
+#endif
   if (g_ok >= 0) return g_ok == 1;
   uintptr_t base = hmp_game_base();
   uint32_t ins = 0;

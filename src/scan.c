@@ -19,27 +19,45 @@
 //   unwatch                        remove all watches
 //
 // Each pass compares the value now with the value at the previous pass. Memory is
-// read with mach_vm_read_overwrite, so a freed address gives an error, never a crash.
+// read through the system (plat_read_mem), so a freed address gives an error, never a
+// crash.
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE // dladdr, process_vm_readv (Linux runs the unit tests)
+#endif
 #include "hmp.h"
+#include "plat.h"
 
-#include <dlfcn.h>
-#include <mach/mach.h>
-#include <mach/mach_vm.h>
-#include <mach-o/dyld.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-#define OUR_TAG 250 // VM tag for our own buffers, so scans skip them
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <tlhelp32.h>
+#elif defined(__APPLE__)
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#include <mach-o/dyld.h>
+#else
+#include <sys/mman.h>
+#endif
+#ifndef _WIN32
+#include <dlfcn.h>
+#endif
+
+#define OUR_TAG 250 // VM tag for our own buffers, so scans skip them (macOS)
+typedef uint64_t scan_addr_t; // an address in this process, on every system
+typedef uint64_t scan_size_t;
 
 enum { T_F32, T_F64, T_I32, T_COUNT };
 static const char *const TYPE_NAME[T_COUNT] = {"f32", "f64", "i32"};
 static const int TYPE_SIZE[T_COUNT] = {4, 8, 4};
 
 typedef struct {
-  mach_vm_address_t addr;
-  mach_vm_size_t size;
+  scan_addr_t addr;
+  scan_size_t size;
   uint8_t *data;              // value at the previous pass
   uint64_t *alive[T_COUNT];   // one bit per aligned slot, NULL when the type is off
   uint64_t count[T_COUNT];
@@ -50,30 +68,42 @@ static int g_region_n;
 static bool g_types[T_COUNT];
 static int g_passes;
 
+// Our own buffers come straight from the system, so that a scan can tell them apart
+// from the game's memory (macOS: by their tag; Windows: the regions are listed before
+// any is allocated).
 static void *our_alloc(size_t size) {
+#if defined(_WIN32)
+  return VirtualAlloc(NULL, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+#elif defined(__APPLE__)
   mach_vm_address_t a = 0;
-  if (mach_vm_allocate(mach_task_self(), &a, size, VM_FLAGS_ANYWHERE | VM_MAKE_TAG(OUR_TAG)) !=
-      KERN_SUCCESS)
+  if (mach_vm_allocate(mach_task_self(), &a, size,
+                       VM_FLAGS_ANYWHERE | VM_MAKE_TAG(OUR_TAG)) != KERN_SUCCESS)
     return NULL;
   return (void *)a;
+#else
+  void *p = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  return p == MAP_FAILED ? NULL : p;
+#endif
 }
 
 static void our_free(void *p, size_t size) {
-  if (p) mach_vm_deallocate(mach_task_self(), (mach_vm_address_t)p, size);
+  if (!p) return;
+#if defined(_WIN32)
+  VirtualFree(p, 0, MEM_RELEASE);
+#elif defined(__APPLE__)
+  mach_vm_deallocate(mach_task_self(), (mach_vm_address_t)p, size);
+#else
+  munmap(p, size);
+#endif
 }
 
-static bool read_mem(mach_vm_address_t addr, void *out, size_t n) {
-  mach_vm_size_t got = 0;
-  return mach_vm_read_overwrite(mach_task_self(), addr, n, (mach_vm_address_t)out, &got) ==
-             KERN_SUCCESS &&
-         got == n;
+static bool read_mem(scan_addr_t addr, void *out, size_t n) {
+  return plat_read_mem(addr, out, n);
 }
 
 bool scan_read(uint64_t addr, void *out, size_t n) { return read_mem(addr, out, n); }
 
-bool scan_write_i32(uint64_t addr, int32_t v) {
-  return mach_vm_write(mach_task_self(), addr, (vm_offset_t)&v, 4) == KERN_SUCCESS;
-}
+bool scan_write_i32(uint64_t addr, int32_t v) { return plat_write_mem(addr, &v, 4); }
 
 static void scan_reset(void) {
   for (int i = 0; i < g_region_n; i++) {
@@ -89,8 +119,35 @@ static void scan_reset(void) {
 }
 
 // Calls fn for every readable+writable region that belongs to the game.
-typedef void (*RegionFn)(mach_vm_address_t addr, mach_vm_size_t size, unsigned tag, void *ctx);
+typedef void (*RegionFn)(scan_addr_t addr, scan_size_t size, unsigned tag, void *ctx);
 
+#if defined(_WIN32)
+// The regions are listed first and visited after, so the buffers a visit allocates
+// are never scanned themselves.
+static void for_each_region(RegionFn fn, void *ctx) {
+  size_t cap = 4096, n = 0;
+  MEMORY_BASIC_INFORMATION *list = our_alloc(cap * sizeof *list);
+  if (!list) return;
+  uintptr_t addr = 0;
+  MEMORY_BASIC_INFORMATION mi;
+  while (n < cap && VirtualQuery((LPCVOID)addr, &mi, sizeof mi) == sizeof mi) {
+    DWORD prot = mi.Protect & 0xff;
+    bool rw = mi.State == MEM_COMMIT && !(mi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) &&
+              (prot == PAGE_READWRITE || prot == PAGE_WRITECOPY ||
+               prot == PAGE_EXECUTE_READWRITE || prot == PAGE_EXECUTE_WRITECOPY);
+    // mapped views are mostly the graphics driver's: skip them, like macOS's IOKit
+    bool skip = mi.Type == MEM_MAPPED || mi.RegionSize > (256ull << 20);
+    if (rw && !skip) list[n++] = mi;
+    uintptr_t next = (uintptr_t)mi.BaseAddress + mi.RegionSize;
+    if (next <= addr) break;
+    addr = next;
+  }
+  for (size_t i = 0; i < n; i++)
+    fn((uint64_t)(uintptr_t)list[i].BaseAddress, (uint64_t)list[i].RegionSize,
+       list[i].Type == MEM_IMAGE ? 1u : 0u, ctx);
+  our_free(list, cap * sizeof *list);
+}
+#elif defined(__APPLE__)
 static void for_each_region(RegionFn fn, void *ctx) {
   mach_vm_address_t addr = 0;
   natural_t depth = 0;
@@ -114,13 +171,20 @@ static void for_each_region(RegionFn fn, void *ctx) {
     addr += size;
   }
 }
+#else
+// Linux runs only the unit tests: no regions to scan.
+static void for_each_region(RegionFn fn, void *ctx) {
+  (void)fn;
+  (void)ctx;
+}
+#endif
 
 typedef struct {
   int cap;
   uint64_t bytes;
 } StartCtx;
 
-static void add_region(mach_vm_address_t addr, mach_vm_size_t size, unsigned tag, void *vctx) {
+static void add_region(scan_addr_t addr, scan_size_t size, unsigned tag, void *vctx) {
   StartCtx *ctx = vctx;
   if (ctx->bytes + size > (3ull << 30)) return; // 3 GB cap
   if (g_region_n == ctx->cap) {
@@ -251,15 +315,33 @@ static void scan_filter(int filter, double a, double b, const char *what) {
   log_totals(what);
 }
 
+// "IMAGE+0xOFFSET" for an address inside a loaded image, else "heap".
 static void describe_addr(char *out, size_t n, uint64_t addr) {
+#if defined(_WIN32)
+  HMODULE m = NULL;
+  char path[MAX_PATH];
+  if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                             GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                         (LPCSTR)(uintptr_t)addr, &m) &&
+      GetModuleFileNameA(m, path, sizeof path)) {
+    const char *base = plat_last_sep(path);
+    char stem[MAX_PATH];
+    snprintf(stem, sizeof stem, "%s", base ? base + 1 : path);
+    char *dot = strrchr(stem, '.'); // "Crispr", as scan_resolve takes it
+    if (dot) *dot = 0;
+    snprintf(out, n, "%s+0x%llx", stem, (unsigned long long)(addr - (uint64_t)(uintptr_t)m));
+    return;
+  }
+#else
   Dl_info info;
   if (dladdr((const void *)addr, &info) && info.dli_fname) {
     const char *base = strrchr(info.dli_fname, '/');
     snprintf(out, n, "%s+0x%llx", base ? base + 1 : info.dli_fname,
              (unsigned long long)(addr - (uint64_t)info.dli_fbase));
-  } else {
-    snprintf(out, n, "heap");
+    return;
   }
+#endif
+  snprintf(out, n, "heap");
 }
 
 static void scan_list(int max, const char *name) {
@@ -300,7 +382,7 @@ typedef struct {
   int found;
 } PtrCtx;
 
-static void find_ptrs(mach_vm_address_t addr, mach_vm_size_t size, unsigned tag, void *vctx) {
+static void find_ptrs(scan_addr_t addr, scan_size_t size, unsigned tag, void *vctx) {
   PtrCtx *c = vctx;
   uint8_t *buf = our_alloc(size);
   if (!buf) return;
@@ -332,7 +414,7 @@ typedef struct {
   int found;
 } FindCtx;
 
-static void find_in_region(mach_vm_address_t addr, mach_vm_size_t size, unsigned tag, void *vctx) {
+static void find_in_region(scan_addr_t addr, scan_size_t size, unsigned tag, void *vctx) {
   FindCtx *c = vctx;
   if (c->found >= 300) return;
   uint8_t *buf = our_alloc(size);
@@ -412,21 +494,39 @@ static bool image_base(const char *name, size_t len, uint64_t *out) {
     *out = s_base;
     return true;
   }
-  for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+  uint64_t found = 0;
+#if defined(_WIN32)
+  // "Crispr" or "Crispr.exe": a module's file name, with or without its extension
+  HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
+  if (snap != INVALID_HANDLE_VALUE) {
+    MODULEENTRY32 me;
+    me.dwSize = sizeof me;
+    for (BOOL ok = Module32First(snap, &me); ok && !found; ok = Module32Next(snap, &me)) {
+      const char *m = me.szModule;
+      const char *dot = strrchr(m, '.');
+      size_t stem = dot ? (size_t)(dot - m) : strlen(m);
+      if ((strlen(m) == len || stem == len) && !_strnicmp(m, name, len))
+        found = (uint64_t)(uintptr_t)me.modBaseAddr;
+    }
+    CloseHandle(snap);
+  }
+#elif defined(__APPLE__)
+  for (uint32_t i = 0; i < _dyld_image_count() && !found; i++) {
     const char *path = _dyld_get_image_name(i);
     const char *base = path ? strrchr(path, '/') : NULL;
     base = base ? base + 1 : path;
-    if (base && strlen(base) == len && !strncmp(base, name, len)) {
-      *out = (uint64_t)_dyld_get_image_header(i);
-      if (len < sizeof s_name) {
-        memcpy(s_name, name, len);
-        s_name[len] = 0;
-        s_base = *out;
-      }
-      return true;
-    }
+    if (base && strlen(base) == len && !strncmp(base, name, len))
+      found = (uint64_t)_dyld_get_image_header(i);
   }
-  return false;
+#endif
+  if (!found) return false;
+  *out = found;
+  if (len < sizeof s_name) {
+    memcpy(s_name, name, len);
+    s_name[len] = 0;
+    s_base = found;
+  }
+  return true;
 }
 
 // Resolves "HEX" or "IMAGE+HEX[,HEX...]" (see the top of this file).
@@ -617,7 +717,7 @@ bool scan_command(const char *cmd, const char *rest) {
     if (!strcmp(type, "i32")) ok = scan_write_i32(addr, (int32_t)v);
     else if (!strcmp(type, "f32")) {
       float f = (float)v;
-      ok = mach_vm_write(mach_task_self(), addr, (vm_offset_t)&f, 4) == KERN_SUCCESS;
+      ok = plat_write_mem(addr, &f, 4);
     }
     hmp_log("poke %s (0x%llx) %s %g: %s", expr, (unsigned long long)addr, type, v,
             ok ? "ok" : "failed");

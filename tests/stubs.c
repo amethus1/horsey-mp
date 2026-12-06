@@ -5,12 +5,15 @@
 
 #include "../src/hmp.h"
 #include "../src/net.h"
+#include "../src/plat.h"
 #include "../src/sdl_min.h"
 
 #include <stdarg.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef _WIN32
 #include <unistd.h>
+#endif
 
 // ---- SDL3
 uint64_t t_ticks_ns = 1000000000ull;
@@ -64,9 +67,15 @@ void hmp_log(const char *fmt, ...) {
 const char *hmp_home(void) {
   static char dir[512];
   if (!dir[0]) {
+#ifdef _WIN32
+    const char *tmp = getenv("TEMP");
+    snprintf(dir, sizeof dir, "%s\\hmp-test-%u", tmp && *tmp ? tmp : ".", plat_random32());
+    plat_mkdir(dir);
+#else
     const char *tmp = getenv("TMPDIR");
     snprintf(dir, sizeof dir, "%s/hmp-test-XXXXXX", tmp && *tmp ? tmp : "/tmp");
     if (!mkdtemp(dir)) snprintf(dir, sizeof dir, "/nonexistent-hmp-test");
+#endif
   }
   return dir;
 }

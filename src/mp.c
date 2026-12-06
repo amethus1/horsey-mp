@@ -822,7 +822,7 @@ static void set_racer(const char *how) {
 }
 
 void mp_init(void) {
-  g_me.id = arc4random();
+  g_me.id = plat_random32();
   if (!g_me.id) g_me.id = 1;
   for (int k = 0; k < MY_MAX_HORSES; k++) {
     g_me.fin_frames[k] = -1;

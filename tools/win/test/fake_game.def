@@ -1,0 +1,18 @@
+; What fake_game.c calls in SDL3.dll.
+LIBRARY SDL3.dll
+EXPORTS
+SDL_Init
+SDL_GetError
+SDL_GetPrefPath
+SDL_free
+SDL_CreateWindow
+SDL_CreateRenderer
+SDL_PollEvent
+SDL_SetRenderDrawColor
+SDL_RenderClear
+SDL_RenderFillRect
+SDL_RenderPresent
+SDL_Delay
+SDL_DestroyRenderer
+SDL_DestroyWindow
+SDL_Quit

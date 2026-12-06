@@ -156,7 +156,7 @@ void records_load(void) {
     line[strcspn(line, "\r\n")] = 0;
     char *field[8];
     int n = 0;
-    for (char *c = line, *tok; n < 8 && (tok = strsep(&c, "\t"));) field[n++] = tok;
+    for (char *c = line, *tok; n < 8 && (tok = plat_strsep(&c, "\t"));) field[n++] = tok;
     if (n == 7 && !strcmp(field[0], "H")) {
       Rec *r = rec_find(field[1], field[2], true);
       r->races = atoi(field[3]);
@@ -187,7 +187,7 @@ static void records_save(void) {
             g_rec[i].podium, g_rec[i].best);
   for (int i = 0; i < g_nbettor; i++)
     fprintf(f, "B\t%s\t%d\t%d\t%d\n", g_bettor[i].name, g_bettor[i].bets, g_bettor[i].won, g_bettor[i].net);
-  if (fclose(f) == 0) rename(tmp, path);
+  if (fclose(f) == 0) plat_replace(tmp, path);
 }
 
 // Each player's stake in the race on now, noted while it runs: by the results a

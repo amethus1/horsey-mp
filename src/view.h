@@ -1,6 +1,7 @@
 // What the mod draws itself (src/view.c): the shared race, and a small UI toolkit
 // for the multiplayer panel.
 #pragma once
+#include "hmp.h"
 #include "race.h"
 #include "sdl_min.h"
 
@@ -38,7 +39,7 @@ float ui_height(void);
 void ui_rect(float x, float y, float w, float h, Rgba c);
 // size: glyph height in UI units (8 = the normal size). Returns the text's width.
 float ui_text(float x, float y, float size, Rgba c, const char *fmt, ...)
-    __attribute__((format(printf, 5, 6)));
+    HMP_PRINTF(5, 6);
 float ui_text_w(float size, const char *s);
 bool ui_button(float x, float y, float w, float h, const char *label, bool on, bool enabled);
 // The mouse, output px (call before ui_begin): buttons light up under it.
