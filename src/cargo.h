@@ -1,0 +1,35 @@
+// What is inside the truck (src/cargo.c): the animals riding in the trailer, and the
+// truck's tools. Trades move them from one player's game to the other's: an animal
+// is packed with the game's own save code, taken out of the giver's trailer, and
+// rebuilt in the receiver's trailer with the game's own load code.
+#pragma once
+#include <stdbool.h>
+#include <stdint.h>
+
+#define CARGO_MAX 12 // animals listed from one trailer
+#define ITEMS 5      // the truck's tools, item slots 1..5 (slot 0 is the hand)
+
+typedef struct __attribute__((packed)) {
+  uint32_t key;  // which animal, while it stays in this game (0 = none)
+  char name[16]; // as the game names it ("" none)
+  char kind[8];  // "Horse", "Giraff"... (the game keeps six letters)
+  uint8_t age, max_age; // days, and the age it dies at (255 unknown)
+  uint8_t pad[2];
+} CargoAnimal;
+
+// The game build has everything where the mod expects it (else no truck trading).
+bool cargo_ok(void);
+// The animals in my trailer now. Returns how many (0 .. max).
+int cargo_list(CargoAnimal *out, int max);
+
+const char *cargo_item_name(int i, int n); // "lasso" / "lassos" for item i (0 .. ITEMS-1)
+int cargo_item_get(int i);                 // how many I have, -1 unknown
+bool cargo_item_add(int i, int delta);     // never below 0
+
+// Packs the animal into buf (its name, its record and the game's own save of it).
+// Returns the length, or -1 (not in my trailer, buf too small, unknown build).
+int cargo_pack(uint32_t key, uint8_t *buf, int cap);
+// Takes the animal out of my trailer (the game's object is kept, unused).
+bool cargo_remove(uint32_t key);
+// Builds a packed animal in my trailer. Its name, on success, goes to name.
+bool cargo_unpack(const uint8_t *buf, int len, char name[16]);

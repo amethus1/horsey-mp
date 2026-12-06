@@ -1,0 +1,311 @@
+// What the mod draws itself: the shared race and the multiplayer panel's widgets.
+// See view.h. The race copies the game's own race screen: the colours, sizes and
+// positions below were read from the game's draw calls (build 27098912), and the
+// grandstand, post and sign come from the game's own sprite sheet.
+#include "view.h"
+
+#include "font.h"
+#include "hmp.h"
+
+#include <math.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <string.h>
+
+SDL_Texture *hmp_tex_by_hash(uint64_t hash); // hook.c
+
+#define SHEET_HASH 0x984a0e5122ac5556ull // 512x512 sprite sheet
+#define FONT_HASH 0xe5558039e05255f7ull  // 128x128 font with the cloth numbers
+
+static SDL_Renderer *g_r;
+static float g_s;   // output px per world unit
+static float g_cam; // track x of the left edge
+static int g_lanes; // lanes in the race drawn
+
+static SDL_FColor fcol(Rgba c) {
+  return (SDL_FColor){c.r / 255.0f, c.g / 255.0f, c.b / 255.0f, c.a / 255.0f};
+}
+static Rgba rgbf(float r, float g, float b) {
+  return (Rgba){(uint8_t)lrintf(r * 255), (uint8_t)lrintf(g * 255), (uint8_t)lrintf(b * 255), 255};
+}
+
+// A quad in world units (x scrolls with the camera unless fixed).
+static void quad(SDL_Texture *t, float x0, float y0, float x1, float y1, float u0, float v0,
+                 float u1, float v1, Rgba c, bool fixed) {
+  float ox = fixed ? 0 : g_cam;
+  float X0 = (x0 - ox) * g_s, X1 = (x1 - ox) * g_s, Y0 = y0 * g_s, Y1 = y1 * g_s;
+  float xy[12] = {X0, Y0, X1, Y0, X0, Y1, X1, Y0, X0, Y1, X1, Y1};
+  float uv[12] = {u0, v0, u1, v0, u0, v1, u1, v0, u0, v1, u1, v1};
+  SDL_FColor col[6];
+  for (int i = 0; i < 6; i++) col[i] = fcol(c);
+  SDL_RenderGeometryRaw(g_r, t, xy, 8, col, sizeof(SDL_FColor), t ? uv : NULL, 8, 6, NULL, 0, 0);
+}
+
+static void rect(float x0, float y0, float x1, float y1, Rgba c) {
+  quad(NULL, x0, y0, x1, y1, 0, 0, 0, 0, c, false);
+}
+
+static void sprite(float x0, float y0, float x1, float y1, float u0, float v0, float u1, float v1,
+                   Rgba c) {
+  SDL_Texture *sheet = hmp_tex_by_hash(SHEET_HASH);
+  if (sheet) quad(sheet, x0, y0, x1, y1, u0, v0, u1, v1, c, false);
+  else rect(x0, y0, x1, y1, c);
+}
+
+// Text in output pixels: the game's own font when it is there, else SDL's 8x8 debug
+// font; h = height of a capital in px.
+static float text_px(float x, float y, float h, Rgba c, const char *s) {
+  if (font_ready()) {
+    uint8_t col[4] = {c.r, c.g, c.b, c.a};
+    return font_draw(g_r, x, y, h / FONT_CAP, col, s);
+  }
+  float k = h / 8.0f;
+  float sx, sy;
+  SDL_GetRenderScale(g_r, &sx, &sy);
+  SDL_SetRenderScale(g_r, k, k);
+  SDL_SetRenderDrawColor(g_r, c.r, c.g, c.b, c.a);
+  SDL_RenderDebugText(g_r, x / k, y / k, s);
+  SDL_SetRenderScale(g_r, sx, sy);
+  return (float)strlen(s) * h;
+}
+
+float view_track_x(float progress) {
+  return TRACK_START_X + progress * (TRACK_FINISH_X - TRACK_START_X);
+}
+
+// A horse with its anchor at (ax, ground) output px, s output px per world unit, the
+// number on its cloth shown as `number` (1..5; anything else: its own).
+static void draw_pose(const HorsePose *h, float ax, float ground, float s, int number) {
+  static float xy[POSE_MAX_VERTS * 2];
+  static SDL_FColor col[POSE_MAX_VERTS];
+  int n = 0;
+  for (int i = 0; i < h->ncalls; i++) {
+    const PoseCall *c = &h->call[i];
+    if (c->kind == POSE_DIGIT) continue;
+    SDL_FColor fc = fcol(c->col);
+    for (int k = 0; k < c->nv && n < POSE_MAX_VERTS; k++, n++) {
+      xy[n * 2] = ax + h->xy[c->first + k][0] * s;
+      xy[n * 2 + 1] = ground + h->xy[c->first + k][1] * s;
+      col[n] = fc;
+    }
+  }
+  n -= n % 3;
+  if (n) SDL_RenderGeometryRaw(g_r, NULL, xy, 8, col, sizeof(SDL_FColor), NULL, 0, n, NULL, 0, 0);
+
+  // The number on the cloth: the game's glyph for this lane (the digits are one
+  // column of the font, 12 px apart, "1" at v = 59/128).
+  SDL_Texture *font = hmp_tex_by_hash(FONT_HASH);
+  if (!font) return;
+  for (int i = 0; i < h->ncalls; i++) {
+    const PoseCall *c = &h->call[i];
+    if (c->kind != POSE_DIGIT || c->nv > 12) continue;
+    float vmin = 1;
+    for (int k = 0; k < c->nv; k++)
+      if (h->uv[c->first + k][1] < vmin) vmin = h->uv[c->first + k][1];
+    int digit = (int)lrintf((vmin * 128.0f - 59.0f) / 12.0f) + 1;
+    int want = number >= 1 && number <= 5 ? number : digit; // the font's digits end at 5
+    float dv = (float)(want - digit) * 12.0f / 128.0f;
+    float dxy[24], duv[24];
+    SDL_FColor dc[12];
+    for (int k = 0; k < c->nv; k++) {
+      dxy[k * 2] = ax + h->xy[c->first + k][0] * s;
+      dxy[k * 2 + 1] = ground + h->xy[c->first + k][1] * s;
+      duv[k * 2] = h->uv[c->first + k][0];
+      duv[k * 2 + 1] = h->uv[c->first + k][1] + dv;
+      dc[k] = fcol(c->col);
+    }
+    SDL_RenderGeometryRaw(g_r, font, dxy, 8, dc, sizeof(SDL_FColor), duv, 8, c->nv, NULL, 0, 0);
+  }
+}
+
+static void draw_horse(const HorsePose *h, int lane) {
+  float ax = view_track_x(h->progress) - g_cam;
+  draw_pose(h, ax * g_s, track_lane_ground(lane, g_lanes) * g_s, g_s, lane + 1);
+}
+
+void view_horse(SDL_Renderer *r, const HorsePose *h, float ax, float ground, float s, int number) {
+  g_r = r;
+  SDL_BlendMode blend;
+  SDL_GetRenderDrawBlendMode(r, &blend);
+  SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
+  draw_pose(h, ax, ground, s, number);
+  SDL_SetRenderDrawBlendMode(r, blend);
+}
+
+void view_lane_band(int lane, int lanes, float *top, float *bottom) {
+  int n = lanes > 4 ? lanes : 4;
+  *bottom = track_lane_ground(lane, n);
+  *top = *bottom - track_lane_pitch(n);
+}
+
+static const char *place_str(int p) {
+  static const char *s[] = {"", "1st", "2nd", "3rd", "4th", "5th", "6th", "7th", "8th"};
+  return p >= 0 && p <= 8 ? s[p] : "";
+}
+
+static Rgba place_col(int p) {
+  switch (p) {
+  case 1: return rgbf(0.27f, 0.38f, 0.91f);
+  case 2: return rgbf(0.91f, 0.23f, 0.34f);
+  case 3: return rgbf(0.16f, 0.62f, 0.25f);
+  default: return rgbf(0.45f, 0.45f, 0.45f);
+  }
+}
+
+void view_race(SDL_Renderer *r, int out_w, int out_h, const RaceView *v) {
+  g_r = r;
+  g_s = (float)out_w / 320.0f;
+  g_cam = v->cam_x;
+  g_lanes = v->lanes > 4 ? v->lanes : 4;
+  float view_w = 320.0f, view_h = (float)out_h / g_s;
+  SDL_BlendMode blend;
+  SDL_GetRenderDrawBlendMode(r, &blend);
+  SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
+
+  Rgba white = {255, 255, 255, 255};
+  quad(NULL, 0, 0, view_w, 32, 0, 0, 0, 0, rgbf(0.51f, 0.84f, 1.00f), true); // sky
+  quad(NULL, 0, 32, view_w, view_h, 0, 0, 0, 0, rgbf(0.69f, 1.00f, 0.49f), true); // grass
+  for (int i = 0; i < g_lanes; i++) {
+    float gy = track_lane_ground(i, g_lanes);
+    rect(0, gy, 752, gy + 1, rgbf(0.85f, 0.86f, 0.19f));
+  }
+  rect(TRACK_START_X, 32, TRACK_START_X + 4, 152, white);
+  sprite(84, 2, 173, 32, 0.7168f, 0.2383f, 0.8906f, 0.2969f, white); // grandstands
+  sprite(484, 2, 573, 32, 0.7168f, 0.2383f, 0.8906f, 0.2969f, white);
+  // "8 FURLONG" sign
+  Rgba wood = rgbf(0.86f, 0.47f, 0.19f), leg = rgbf(0.48f, 0.25f, 0.00f);
+  sprite(215, 22, 219, 29, 0.3984f, 0.2695f, 0.4062f, 0.2832f, wood);
+  sprite(258, 22, 262, 29, 0.4062f, 0.2695f, 0.4141f, 0.2832f, wood);
+  rect(218, 22, 259, 29, wood);
+  rect(222, 29, 225, 32, leg);
+  rect(251, 29, 254, 32, leg);
+  sprite(218, 23, 222, 28, 0.3789f, 0.2695f, 0.3867f, 0.2793f, white);
+  sprite(225, 23, 258, 28, 0.3984f, 0.2852f, 0.4629f, 0.2949f, white);
+  rect(368, 32, 369, 152, white); // distance markers
+  rect(480, 32, 481, 152, white);
+  rect(TRACK_FINISH_X, 32, TRACK_FINISH_X + 4, 152, white);
+  sprite(TRACK_FINISH_X - 4, 4, TRACK_FINISH_X + 8, 32, 0.6875f, 0.2383f, 0.7109f, 0.2930f, white);
+  // fence
+  Rgba fence = rgbf(0.84f, 0.49f, 0.43f);
+  rect(-21, 159, g_cam + view_w + 4, 163, fence);
+  float first = -21 + 58.0f * floorf((g_cam - 4 + 21) / 58.0f);
+  for (float x = first; x < g_cam + view_w; x += 58) rect(x, 162, x + 4, 182, fence);
+
+  for (int i = 0; i < RACE_LANES; i++)
+    if (v->lane[i].used && v->lane[i].pose && v->lane[i].pose->valid) draw_horse(v->lane[i].pose, i);
+
+  // name tags in each lane's top-left corner, places by the post (screen-fixed)
+  for (int i = 0; i < RACE_LANES; i++) {
+    const ViewLane *L = &v->lane[i];
+    if (!L->used) continue;
+    float pitch = track_lane_pitch(g_lanes); // world units between lanes
+    float h = pitch < 20.0f ? 4.0f : 5.0f;
+    float top = track_lane_ground(i, g_lanes) - pitch + 2.0f;
+    char tag[48]; // "<" when the horse has dropped behind the camera
+    bool behind = L->pose && L->pose->valid && view_track_x(L->pose->progress) + 30.0f < g_cam;
+    snprintf(tag, sizeof tag, "%s%s", behind ? "< " : "", L->name);
+    float w = (float)strlen(tag) * h;
+    quad(NULL, 2, top, 2 + w + 4, top + h + 3, 0, 0, 0, 0, (Rgba){255, 255, 255, 190}, true);
+    text_px(4.0f * g_s, (top + 1.5f) * g_s, h * g_s, L->col, tag);
+    if (L->place) {
+      float px = (TRACK_FINISH_X + 8 - g_cam) * g_s;
+      float py = (track_lane_ground(i, g_lanes) - (pitch < 20.0f ? pitch - 2.0f : 20.0f)) * g_s;
+      float bigh = (pitch < 20.0f ? 7.0f : 9.0f) * g_s;
+      float tw = text_px(px, py, bigh, place_col(L->place), place_str(L->place));
+      if (L->frames >= 0) {
+        char t[32];
+        snprintf(t, sizeof t, "%.2fs", (double)L->frames / 60.0);
+        text_px(px + tw + 2 * g_s, py + 3 * g_s, 4.0f * g_s, rgbf(0.2f, 0.2f, 0.2f), t);
+      } else {
+        text_px(px + tw + 2 * g_s, py + 3 * g_s, 4.0f * g_s, rgbf(0.2f, 0.2f, 0.2f), "DNF");
+      }
+    }
+  }
+  SDL_SetRenderDrawBlendMode(r, blend);
+}
+
+// ---------------------------------------------------------------- UI widgets
+
+static float g_ui;              // output px per UI unit
+static int g_ui_w, g_ui_h;      // output size
+static bool g_click;
+static float g_click_x, g_click_y; // UI units
+static float g_mouse_x = -1, g_mouse_y = -1; // UI units
+static float g_mouse_px = -1, g_mouse_py = -1; // output px (set by ui_mouse)
+
+float ui_scale(void) { return g_ui; }
+float ui_width(void) { return (float)g_ui_w / g_ui; }
+float ui_height(void) { return (float)g_ui_h / g_ui; }
+
+void ui_begin(SDL_Renderer *r, int out_w, int out_h, bool clicked, float click_x, float click_y) {
+  g_r = r;
+  g_ui_w = out_w;
+  g_ui_h = out_h;
+  g_ui = out_h >= 1400 ? 3.0f : (out_h >= 700 ? 2.0f : 1.0f);
+  g_click = clicked;
+  g_click_x = click_x / g_ui;
+  g_click_y = click_y / g_ui;
+  g_mouse_x = g_mouse_px / g_ui;
+  g_mouse_y = g_mouse_py / g_ui;
+  SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
+}
+
+void ui_end(void) { g_click = false; }
+
+void ui_rect(float x, float y, float w, float h, Rgba c) {
+  SDL_FRect fr = {x * g_ui, y * g_ui, w * g_ui, h * g_ui};
+  SDL_SetRenderDrawColor(g_r, c.r, c.g, c.b, c.a);
+  SDL_RenderFillRect(g_r, &fr);
+}
+
+float ui_text_w(float size, const char *s) {
+  return font_ready() ? font_width(size / FONT_CAP, s) : (float)strlen(s) * size;
+}
+
+void ui_mouse(float px, float py) {
+  g_mouse_px = px;
+  g_mouse_py = py;
+}
+
+bool ui_hover(float x, float y, float w, float h) {
+  return g_mouse_x >= x && g_mouse_x < x + w && g_mouse_y >= y && g_mouse_y < y + h;
+}
+
+bool ui_area(float x, float y, float w, float h) {
+  bool hit = g_click && g_click_x >= x && g_click_x < x + w && g_click_y >= y && g_click_y < y + h;
+  if (hit) g_click = false;
+  return hit;
+}
+
+void ui_frame(float x, float y, float w, float h, float t, Rgba c) {
+  ui_rect(x, y, w, t, c);
+  ui_rect(x, y + h - t, w, t, c);
+  ui_rect(x, y, t, h, c);
+  ui_rect(x + w - t, y, t, h, c);
+}
+
+float ui_text(float x, float y, float size, Rgba c, const char *fmt, ...) {
+  char buf[256];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(buf, sizeof buf, fmt, ap);
+  va_end(ap);
+  return text_px(x * g_ui, y * g_ui, size * g_ui, c, buf) / g_ui;
+}
+
+bool ui_button(float x, float y, float w, float h, const char *label, bool on, bool enabled) {
+  bool hit = enabled && g_click && g_click_x >= x && g_click_x < x + w && g_click_y >= y &&
+             g_click_y < y + h;
+  bool hov = enabled && ui_hover(x, y, w, h);
+  Rgba bg = !enabled ? (Rgba){205, 205, 205, 255}
+            : on    ? (Rgba){69, 97, 232, 255}
+            : hov   ? (Rgba){255, 236, 160, 255}
+                    : (Rgba){242, 242, 242, 255};
+  Rgba fg = !enabled ? (Rgba){150, 150, 150, 255} : (on ? (Rgba){255, 255, 255, 255} : (Rgba){30, 30, 30, 255});
+  ui_rect(x, y, w, h, bg);
+  if (enabled && !on) ui_frame(x, y, w, h, 1, hov ? (Rgba){200, 150, 20, 255} : (Rgba){170, 170, 170, 255});
+  float tw = ui_text_w(8, label);
+  ui_text(x + (w - tw) / 2, y + (h - 8) / 2, 8, fg, "%s", label);
+  if (hit) g_click = false; // one widget per click
+  return hit;
+}

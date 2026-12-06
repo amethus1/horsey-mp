@@ -1,0 +1,1038 @@
+// Horsey MP, milestone 0: code that runs inside a private development copy of
+// Horsey Game (made by tools/make_dev_copy.sh, started by tools/launch.sh).
+//
+// The game is a native SDL3 program, so instead of patching its code we replace
+// a few SDL3 functions it imports (dyld interposing). That gives us:
+//   - its save folder (SDL_GetPrefPath), redirected to a private profile so the
+//     real save is never touched and two copies can run on one Mac;
+//   - every frame (SDL_RenderPresent), where we draw our overlay and screenshots;
+//   - its input (SDL_PollEvent), which we log and can add events to;
+//   - what it draws (SDL_RenderTexture / SDL_RenderGeometryRaw), which we count
+//     and can dump for one frame to learn where things are on screen.
+//
+// Environment (set by tools/launch.sh):
+//   HMP_HOME       folder for this copy: hook.log, status.txt, shots/, dumps/, cmd
+//   HMP_PROFILE    folder handed to the game as its save folder
+//   HMP_SCRIPT     commands to run at start, separated by ';'
+//   HMP_OVERLAY    0 hides the overlay (default 1)
+//   HMP_INPUT_LOG  0 off, 1 keys and clicks (default), 2 also mouse motion
+//   HMP_CARE       horse care: all, or any of food,rest,age (see src/race.h)
+//
+// Commands, from HMP_SCRIPT or written to HMP_HOME/cmd while running (tools/cmd.sh):
+//   wait N | sleep MS | key NAME [FRAMES] | down NAME | up NAME | move X Y |
+//   click X Y [right] | drag X1 Y1 X2 Y2 | wheel DY | text STRING | shot NAME |
+//   shotui NAME (with overlay) | dump | overlay 0|1 | log TEXT | mark TOKEN | probe | quit |
+//   care all|none|food,rest,age | horses (log the horse objects on screen)
+//   and the scanner's scan / peek / watch / unwatch (src/scan.c)
+// Mouse coordinates are window coordinates, the same as a screenshot's pixels.
+#include "hmp.h"
+#include "mp.h"
+#include "map.h"
+#include "race.h"
+#include "sdl_min.h"
+
+#include <ctype.h>
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
+#include <pthread.h>
+#include <errno.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#define DYLD_INTERPOSE(replacement, replacee)                                          \
+  __attribute__((used)) static struct {                                                \
+    const void *r;                                                                     \
+    const void *e;                                                                     \
+  } interpose_##replacee __attribute__((section("__DATA,__interpose"))) = {            \
+      (const void *)(unsigned long)&replacement, (const void *)(unsigned long)&replacee};
+
+// ---------------------------------------------------------------- state
+
+static FILE *g_log;
+static char g_home[1024];
+static char g_profile[1024];
+static int g_overlay = 1;
+static int g_input_log = 1;
+static struct timespec g_start;
+
+static SDL_Renderer *g_renderer;
+static Uint32 g_window_id;
+static int g_out_w, g_out_h; // render output, pixels
+static int g_win_w, g_win_h; // window, points (= mouse coordinates)
+static Uint64 g_frame;
+static double g_fps;
+static Uint64 g_fps_t0, g_fps_f0;
+
+static float g_mouse_x, g_mouse_y;
+static Uint32 g_mouse_buttons; // bit (b-1) set while button b is down
+static Uint32 g_kbd_which, g_mouse_which;
+
+// draw calls in the frame being built / the last finished frame
+static int g_n_tex, g_n_geo, g_n_verts;
+static int g_last_tex, g_last_geo, g_last_verts;
+// first vertex of the frame's first geometry call: the top-left map tile, whose
+// offset moves with the camera (modulo one tile)
+static float g_first_x, g_first_y, g_last_first_x, g_last_first_y;
+
+static FILE *g_dump; // open while recording one frame's draw calls
+static int g_dump_request;
+static int g_dump_verts;
+static char g_shot_request[128];
+static bool g_shot_with_overlay;
+
+// ---------------------------------------------------------------- utilities
+
+static double elapsed(void) {
+  struct timespec now;
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  return (double)(now.tv_sec - g_start.tv_sec) + (double)(now.tv_nsec - g_start.tv_nsec) / 1e9;
+}
+
+void hmp_log(const char *fmt, ...) {
+  if (!g_log) return;
+  fprintf(g_log, "[%8.3f f%-6llu] ", elapsed(), (unsigned long long)g_frame);
+  va_list ap;
+  va_start(ap, fmt);
+  vfprintf(g_log, fmt, ap);
+  va_end(ap);
+  fputc('\n', g_log);
+}
+
+const char *hmp_home(void) { return g_home; }
+uint64_t hmp_frame(void) { return g_frame; }
+
+static void mkdirs(const char *path) {
+  char buf[1024];
+  snprintf(buf, sizeof buf, "%s", path);
+  for (char *p = buf + 1; *p; p++) {
+    if (*p == '/') {
+      *p = 0;
+      mkdir(buf, 0755);
+      *p = '/';
+    }
+  }
+  mkdir(buf, 0755);
+}
+
+static void path_in_home(char *out, size_t n, const char *name) {
+  snprintf(out, n, "%s/%s", g_home, name);
+}
+
+// Writes a whole small file atomically (tmp file + rename).
+static void write_file_atomic(const char *name, const char *text) {
+  char path[1100], tmp[1100];
+  path_in_home(path, sizeof path, name);
+  snprintf(tmp, sizeof tmp, "%s.tmp", path);
+  FILE *f = fopen(tmp, "w");
+  if (!f) return;
+  fputs(text, f);
+  fclose(f);
+  rename(tmp, path);
+}
+
+static void rect_str(char *out, size_t n, const SDL_FRect *r) {
+  if (!r) snprintf(out, n, "-");
+  else snprintf(out, n, "%.1f,%.1f,%.1f,%.1f", r->x, r->y, r->w, r->h);
+}
+
+// ---------------------------------------------------------------- textures
+
+// The game never destroys textures, so a texture pointer is a stable identity.
+// Sprite sheets also get a hash of their pixels, which is the same on every Mac.
+typedef struct {
+  const SDL_Texture *ptr;
+  int id;
+  Uint64 hash;
+} TexInfo;
+
+#define TEX_CAP 8192
+static TexInfo g_tex[TEX_CAP];
+static int g_tex_count;
+
+static TexInfo *tex_find(const SDL_Texture *t, bool insert) {
+  if (!t) return NULL;
+  size_t h = ((size_t)t >> 4) * 0x9E3779B97F4A7C15ull;
+  for (size_t i = 0; i < TEX_CAP; i++) {
+    TexInfo *e = &g_tex[(h + i) % TEX_CAP];
+    if (e->ptr == t) return e;
+    if (!e->ptr) {
+      if (!insert || g_tex_count >= TEX_CAP - 1) return NULL;
+      e->ptr = t;
+      e->id = ++g_tex_count;
+      return e;
+    }
+  }
+  return NULL;
+}
+
+static int tex_id(const SDL_Texture *t) {
+  TexInfo *e = tex_find(t, false);
+  return e ? e->id : (t ? -1 : 0);
+}
+
+// A texture's pixel hash (0 if none).
+uint64_t hmp_tex_hash(const SDL_Texture *t) {
+  TexInfo *e = tex_find(t, false);
+  return e ? e->hash : 0;
+}
+
+// A sprite sheet by its pixel hash (the same on every Mac), or NULL.
+SDL_Texture *hmp_tex_by_hash(uint64_t hash) {
+  static uint64_t last_hash;
+  static SDL_Texture *last;
+  if (hash == last_hash && last) return last;
+  for (int i = 0; i < TEX_CAP; i++) {
+    if (g_tex[i].ptr && g_tex[i].hash == hash) {
+      last_hash = hash;
+      last = (SDL_Texture *)g_tex[i].ptr;
+      return last;
+    }
+  }
+  return NULL;
+}
+
+static Uint64 hash_surface(const SDL_Surface *s) {
+  if (!s || !s->pixels) return 0;
+  int bpp = SDL_BYTESPERPIXEL_OF(s->format);
+  int row = bpp > 0 ? s->w * bpp : s->pitch;
+  if (row > s->pitch) row = s->pitch;
+  Uint64 h = 1469598103934665603ull;
+  for (int y = 0; y < s->h; y++) {
+    const Uint8 *p = (const Uint8 *)s->pixels + (size_t)y * (size_t)s->pitch;
+    for (int x = 0; x < row; x++) h = (h ^ p[x]) * 1099511628211ull;
+  }
+  return h;
+}
+
+// ---------------------------------------------------------------- injected events
+
+typedef struct {
+  Uint64 due; // frame number
+  SDL_Event ev;
+} Pending;
+
+#define PEND_CAP 512
+static Pending g_pend[PEND_CAP];
+static int g_pend_n;
+
+static void push_event(Uint64 due, const SDL_Event *e) {
+  if (g_pend_n >= PEND_CAP) {
+    hmp_log("event queue full, dropping event 0x%x", e->type);
+    return;
+  }
+  g_pend[g_pend_n].due = due;
+  g_pend[g_pend_n].ev = *e;
+  g_pend_n++;
+}
+
+static bool pop_due_event(SDL_Event *out) {
+  for (int i = 0; i < g_pend_n; i++) {
+    if (g_pend[i].due <= g_frame) {
+      *out = g_pend[i].ev;
+      memmove(&g_pend[i], &g_pend[i + 1], (size_t)(g_pend_n - i - 1) * sizeof(Pending));
+      g_pend_n--;
+      out->common.timestamp = SDL_GetTicksNS();
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool key_lookup(const char *name, Uint32 *sc, Uint32 *kc) {
+  if (name[0] && !name[1]) {
+    char c = (char)tolower((unsigned char)name[0]);
+    if (c >= 'a' && c <= 'z') { *sc = 4u + (Uint32)(c - 'a'); *kc = (Uint32)c; return true; }
+    if (c >= '1' && c <= '9') { *sc = 30u + (Uint32)(c - '1'); *kc = (Uint32)c; return true; }
+    if (c == '0') { *sc = 39; *kc = '0'; return true; }
+  }
+  static const struct { const char *n; Uint32 sc, kc; } keys[] = {
+      {"return", 40, 0x0d}, {"enter", 40, 0x0d}, {"escape", 41, 0x1b}, {"esc", 41, 0x1b},
+      {"backspace", 42, 0x08}, {"tab", 43, 0x09}, {"space", 44, 0x20}, {"minus", 45, '-'},
+      {"equals", 46, '='}, {"comma", 54, ','}, {"period", 55, '.'}, {"slash", 56, '/'},
+      {"delete", 76, 0x7f}, {"home", 74, 0}, {"pageup", 75, 0}, {"end", 77, 0},
+      {"pagedown", 78, 0}, {"right", 79, 0}, {"left", 80, 0}, {"down", 81, 0}, {"up", 82, 0},
+      {"lctrl", 224, 0}, {"lshift", 225, 0}, {"lalt", 226, 0}, {"lgui", 227, 0},
+  };
+  for (size_t i = 0; i < sizeof keys / sizeof keys[0]; i++) {
+    if (strcasecmp(name, keys[i].n) == 0) {
+      *sc = keys[i].sc;
+      *kc = keys[i].kc ? keys[i].kc : SDL_KEYCODE_FROM_SCANCODE(keys[i].sc);
+      return true;
+    }
+  }
+  if ((name[0] == 'f' || name[0] == 'F') && isdigit((unsigned char)name[1])) {
+    int n = atoi(name + 1);
+    if (n >= 1 && n <= 12) { *sc = 57u + (Uint32)n; *kc = SDL_KEYCODE_FROM_SCANCODE(*sc); return true; }
+  }
+  if (strncmp(name, "sc:", 3) == 0) {
+    *sc = (Uint32)atoi(name + 3);
+    *kc = SDL_KEYCODE_FROM_SCANCODE(*sc);
+    return true;
+  }
+  return false;
+}
+
+static void queue_key(Uint64 due, Uint32 sc, Uint32 kc, bool down) {
+  SDL_Event e;
+  memset(&e, 0, sizeof e);
+  e.key.type = down ? SDL_EVENT_KEY_DOWN : SDL_EVENT_KEY_UP;
+  e.key.windowID = g_window_id;
+  e.key.which = g_kbd_which;
+  e.key.scancode = sc;
+  e.key.key = kc;
+  e.key.down = down;
+  push_event(due, &e);
+}
+
+static float g_q_mouse_x, g_q_mouse_y; // where the queued events leave the mouse
+
+static void queue_motion(Uint64 due, float x, float y, Uint32 buttons) {
+  SDL_Event e;
+  memset(&e, 0, sizeof e);
+  e.motion.type = SDL_EVENT_MOUSE_MOTION;
+  e.motion.windowID = g_window_id;
+  e.motion.which = g_mouse_which;
+  e.motion.state = buttons;
+  e.motion.x = x;
+  e.motion.y = y;
+  e.motion.xrel = x - g_q_mouse_x;
+  e.motion.yrel = y - g_q_mouse_y;
+  g_q_mouse_x = x;
+  g_q_mouse_y = y;
+  push_event(due, &e);
+}
+
+static void queue_button(Uint64 due, int button, bool down) {
+  SDL_Event e;
+  memset(&e, 0, sizeof e);
+  e.button.type = down ? SDL_EVENT_MOUSE_BUTTON_DOWN : SDL_EVENT_MOUSE_BUTTON_UP;
+  e.button.windowID = g_window_id;
+  e.button.which = g_mouse_which;
+  e.button.button = (Uint8)button;
+  e.button.down = down;
+  e.button.clicks = 1;
+  e.button.x = g_q_mouse_x;
+  e.button.y = g_q_mouse_y;
+  push_event(due, &e);
+}
+
+// A left click at game world coordinates (the 320x180 view), as if by the player.
+void hmp_click_world(float wx, float wy) {
+  float k = (float)(g_win_w > 0 ? g_win_w : 1440) / 320.0f;
+  queue_motion(g_frame, wx * k, wy * k, g_mouse_buttons);
+  queue_button(g_frame + 1, SDL_BUTTON_LEFT, true);
+  queue_button(g_frame + 3, SDL_BUTTON_LEFT, false);
+  hmp_log("click at world %.1f,%.1f (window %.0f,%.0f)", wx, wy, wx * k, wy * k);
+}
+
+// Drag with the left button from one world point to another, the way a hand does it:
+// rest on the thing first (the game picks a horse up only once it is hovered), press,
+// hold a moment, move over 40 frames, release. Takes about 1.6 s.
+void hmp_drag_world(float x1, float y1, float x2, float y2) {
+  float k = (float)(g_win_w > 0 ? g_win_w : 1440) / 320.0f;
+  Uint64 t = g_frame;
+  queue_motion(t, x1 * k, y1 * k, g_mouse_buttons);
+  t += 30;
+  queue_button(t, SDL_BUTTON_LEFT, true);
+  for (int i = 1; i <= 20; i++) queue_motion(t + (Uint64)i, x1 * k + (float)(i & 1), y1 * k, 1u);
+  t += 21;
+  for (int i = 1; i <= 40; i++) {
+    float f = (float)i / 40.0f;
+    queue_motion(t + (Uint64)i, (x1 + (x2 - x1) * f) * k, (y1 + (y2 - y1) * f) * k, 1u);
+  }
+  queue_button(t + 42, SDL_BUTTON_LEFT, false);
+  hmp_log("drag at world %.1f,%.1f to %.1f,%.1f", x1, y1, x2, y2);
+}
+
+// ---------------------------------------------------------------- script
+
+#define SCRIPT_CAP 1024
+static char *g_script[SCRIPT_CAP];
+static int g_script_n;
+static Uint64 g_wait_frame, g_wait_ns;
+
+static void script_add_text(const char *text) {
+  const char *p = text;
+  while (*p) {
+    const char *end = p;
+    while (*end && *end != ';' && *end != '\n') end++;
+    while (p < end && isspace((unsigned char)*p)) p++;
+    const char *e2 = end;
+    while (e2 > p && isspace((unsigned char)e2[-1])) e2--;
+    if (e2 > p && *p != '#') {
+      if (g_script_n < SCRIPT_CAP) g_script[g_script_n++] = strndup(p, (size_t)(e2 - p));
+      else hmp_log("script full, dropping: %.*s", (int)(e2 - p), p);
+    }
+    p = *end ? end + 1 : end;
+  }
+}
+
+static void run_command(char *line) {
+  char cmd[32] = {0};
+  int used = 0;
+  if (sscanf(line, "%31s %n", cmd, &used) < 1) return;
+  const char *rest = line + used;
+  Uint64 now = g_frame;
+
+  if (!strcmp(cmd, "wait")) {
+    g_wait_frame = now + (Uint64)atoll(rest);
+  } else if (!strcmp(cmd, "sleep")) {
+    g_wait_ns = SDL_GetTicksNS() + (Uint64)atoll(rest) * 1000000ull;
+  } else if (!strcmp(cmd, "key") || !strcmp(cmd, "down") || !strcmp(cmd, "up")) {
+    char name[32] = {0};
+    int hold = 4;
+    sscanf(rest, "%31s %d", name, &hold);
+    Uint32 sc, kc;
+    if (!key_lookup(name, &sc, &kc)) {
+      hmp_log("unknown key '%s'", name);
+      return;
+    }
+    if (!strcmp(cmd, "down")) queue_key(now, sc, kc, true);
+    else if (!strcmp(cmd, "up")) queue_key(now, sc, kc, false);
+    else {
+      if (hold < 1) hold = 1;
+      queue_key(now, sc, kc, true);
+      queue_key(now + (Uint64)hold, sc, kc, false);
+      g_wait_frame = now + (Uint64)hold + 2;
+    }
+  } else if (!strcmp(cmd, "move")) {
+    float x = 0, y = 0;
+    sscanf(rest, "%f %f", &x, &y);
+    queue_motion(now, x, y, g_mouse_buttons);
+    g_wait_frame = now + 1;
+  } else if (!strcmp(cmd, "click")) {
+    float x = 0, y = 0;
+    char which[16] = {0};
+    sscanf(rest, "%f %f %15s", &x, &y, which);
+    int b = !strcmp(which, "right") ? SDL_BUTTON_RIGHT : SDL_BUTTON_LEFT;
+    queue_motion(now, x, y, g_mouse_buttons);
+    queue_button(now + 1, b, true);
+    queue_button(now + 3, b, false);
+    g_wait_frame = now + 5;
+  } else if (!strcmp(cmd, "care")) { // care all | none | food,rest,age
+    race_set_care(race_care_parse(rest));
+  } else if (!strcmp(cmd, "horses")) { // log the horses on screen and their objects
+    race_log_horses();
+  } else if (!strcmp(cmd, "clickhorse")) { // clickhorse [X Y]: click the horse nearest X,Y
+    float x = g_win_w / 2.0f, y = g_win_h / 2.0f, hx, hy;
+    sscanf(rest, "%f %f", &x, &y);
+    float k = g_out_w > 0 && g_win_w > 0 ? (float)g_out_w / (float)g_win_w : 1;
+    if (race_nearest_horse(x * k, y * k, &hx, &hy)) {
+      queue_motion(now, hx / k, hy / k, g_mouse_buttons);
+      queue_button(now + 1, SDL_BUTTON_LEFT, true);
+      queue_button(now + 3, SDL_BUTTON_LEFT, false);
+      hmp_log("clickhorse: horse at %.0f,%.0f", hx / k, hy / k);
+    } else {
+      hmp_log("clickhorse: no horse on screen");
+    }
+    g_wait_frame = now + 5;
+  } else if (!strcmp(cmd, "drag") || !strcmp(cmd, "draghorse")) {
+    // draghorse X Y: drag from X,Y to the horse nearest the middle of the screen
+    float x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+    sscanf(rest, "%f %f %f %f", &x1, &y1, &x2, &y2);
+    if (!strcmp(cmd, "draghorse")) {
+      float k = g_out_w > 0 && g_win_w > 0 ? (float)g_out_w / (float)g_win_w : 1, hx, hy;
+      if (!race_nearest_horse(g_out_w / 2.0f, g_out_h / 2.0f, &hx, &hy)) {
+        hmp_log("draghorse: no horse on screen");
+        return;
+      }
+      x2 = hx / k;
+      y2 = hy / k;
+      hmp_log("draghorse: to %.0f,%.0f", x2, y2);
+    }
+    queue_motion(now, x1, y1, g_mouse_buttons);
+    queue_button(now + 1, SDL_BUTTON_LEFT, true);
+    // optional 5th and 6th numbers: frames to move over (12) and to hold first (0)
+    float fsteps = 12, fhold = 0, dummy[4];
+    if (!strcmp(cmd, "drag"))
+      sscanf(rest, "%f %f %f %f %f %f", &dummy[0], &dummy[1], &dummy[2], &dummy[3], &fsteps, &fhold);
+    const int steps = fsteps >= 1 ? (int)fsteps : 12, hold = fhold > 0 ? (int)fhold : 0;
+    for (int i = 1; i <= hold; i++) // small wiggle while held, as a hand would
+      queue_motion(now + 1 + (Uint64)i, x1 + (float)(i & 1), y1, g_mouse_buttons | 1u);
+    for (int i = 1; i <= steps; i++) {
+      float t = (float)i / (float)steps;
+      queue_motion(now + 2 + (Uint64)(hold + i), x1 + (x2 - x1) * t, y1 + (y2 - y1) * t,
+                   g_mouse_buttons | 1u); // left button held
+    }
+    queue_button(now + 3 + (Uint64)(hold + steps), SDL_BUTTON_LEFT, false);
+    g_wait_frame = now + 5 + (Uint64)(hold + steps);
+  } else if (!strcmp(cmd, "wheel")) {
+    SDL_Event e;
+    memset(&e, 0, sizeof e);
+    e.wheel.type = SDL_EVENT_MOUSE_WHEEL;
+    e.wheel.windowID = g_window_id;
+    e.wheel.which = g_mouse_which;
+    e.wheel.y = (float)atof(rest);
+    e.wheel.mouse_x = g_q_mouse_x;
+    e.wheel.mouse_y = g_q_mouse_y;
+    push_event(now, &e);
+    g_wait_frame = now + 2;
+  } else if (!strcmp(cmd, "text")) {
+    SDL_Event e;
+    memset(&e, 0, sizeof e);
+    e.text.type = SDL_EVENT_TEXT_INPUT;
+    e.text.windowID = g_window_id;
+    e.text.text = strdup(rest); // kept alive for the game; tiny, rare
+    push_event(now, &e);
+    g_wait_frame = now + 2;
+  } else if (!strcmp(cmd, "shot") || !strcmp(cmd, "shotui")) {
+    g_shot_with_overlay = !strcmp(cmd, "shotui"); // shotui: include our overlay
+    snprintf(g_shot_request, sizeof g_shot_request, "%s", *rest ? rest : "shot");
+    for (char *c = g_shot_request; *c; c++)
+      if (!isalnum((unsigned char)*c) && *c != '-' && *c != '_') *c = '_';
+  } else if (!strcmp(cmd, "dump")) {
+    g_dump_request = 1;
+  } else if (!strcmp(cmd, "overlay")) {
+    g_overlay = atoi(rest) != 0;
+  } else if (!strcmp(cmd, "log")) {
+    hmp_log("note: %s", rest);
+  } else if (!strcmp(cmd, "mark")) {
+    write_file_atomic("mark", rest);
+  } else if (!strcmp(cmd, "probe")) {
+    hmp_log("probe: first_draw=%.2f,%.2f %s", g_last_first_x, g_last_first_y, rest);
+  } else if (scan_command(cmd, rest)) {
+    // scan / peek / watch / unwatch (scan.c)
+  } else if (mp_command(cmd, rest)) {
+    // mp ... (mp.c)
+  } else if (!strcmp(cmd, "quit")) {
+    SDL_Event e;
+    memset(&e, 0, sizeof e);
+    e.type = SDL_EVENT_QUIT;
+    push_event(now, &e);
+  } else {
+    hmp_log("unknown command: %s", line);
+    return;
+  }
+  hmp_log("cmd: %s", line);
+}
+
+static void script_step(void) {
+  while (g_script_n > 0) {
+    if (g_frame < g_wait_frame) return;
+    if (g_wait_ns && SDL_GetTicksNS() < g_wait_ns) return;
+    g_wait_ns = 0;
+    char *line = g_script[0];
+    memmove(&g_script[0], &g_script[1], (size_t)(g_script_n - 1) * sizeof(char *));
+    g_script_n--;
+    run_command(line);
+    free(line);
+  }
+}
+
+static void poll_cmd_file(void) {
+  char path[1100];
+  path_in_home(path, sizeof path, "cmd");
+  FILE *f = fopen(path, "r");
+  if (!f) return;
+  static char buf[65536];
+  size_t n = fread(buf, 1, sizeof buf - 1, f);
+  buf[n] = 0;
+  fclose(f);
+  unlink(path);
+  script_add_text(buf);
+}
+
+// ---------------------------------------------------------------- frame work
+
+static void take_shot(SDL_Renderer *r, const char *name) {
+  SDL_Surface *s = SDL_RenderReadPixels(r, NULL);
+  if (!s) {
+    hmp_log("shot %s failed: %s", name, SDL_GetError());
+    return;
+  }
+  // Save at window size so screenshot pixels are mouse coordinates.
+  SDL_Surface *out = s;
+  if (g_win_w > 0 && g_win_h > 0 && (s->w != g_win_w || s->h != g_win_h)) {
+    SDL_Surface *scaled = SDL_ScaleSurface(s, g_win_w, g_win_h, SDL_SCALEMODE_LINEAR);
+    if (scaled) out = scaled;
+  }
+  char path[1200];
+  snprintf(path, sizeof path, "%s/shots/%s.png", g_home, name);
+  if (SDL_SavePNG(out, path)) hmp_log("shot %s (%dx%d)", path, out->w, out->h);
+  else hmp_log("shot %s failed: %s", path, SDL_GetError());
+  if (out != s) SDL_DestroySurface(out);
+  SDL_DestroySurface(s);
+}
+
+static void draw_overlay(SDL_Renderer *r) {
+  Uint8 cr, cg, cb, ca;
+  SDL_BlendMode blend;
+  float sx, sy;
+  SDL_GetRenderDrawColor(r, &cr, &cg, &cb, &ca);
+  SDL_GetRenderDrawBlendMode(r, &blend);
+  SDL_GetRenderScale(r, &sx, &sy);
+
+  float s = g_out_h >= 1400 ? 3.0f : (g_out_h >= 700 ? 2.0f : 1.0f);
+  SDL_SetRenderScale(r, s, s);
+  const char *name = strrchr(g_home, '/');
+  name = name ? name + 1 : g_home;
+  char l1[128], l2[128];
+  snprintf(l1, sizeof l1, "HORSEY MP dev [%s]  %.0f fps", name, g_fps);
+  snprintf(l2, sizeof l2, "frame %llu  draws %d+%d", (unsigned long long)g_frame, g_last_tex,
+           g_last_geo);
+  char extra[8][96];
+  int nx = scan_watch_lines(extra, 8);
+  size_t len = strlen(l1) > strlen(l2) ? strlen(l1) : strlen(l2);
+  for (int i = 0; i < nx; i++)
+    if (strlen(extra[i]) > len) len = strlen(extra[i]);
+  // Bottom-right corner, clear of the game's money counter and menu button.
+  float bw = (float)len * 8 + 8, bh = (float)(2 + nx) * 10 + 6;
+  float ox = (float)g_out_w / s - bw - 2, oy = (float)g_out_h / s - bh - 2;
+  if (ox < 0) ox = 0;
+  if (oy < 0) oy = 0;
+  SDL_FRect bg = {ox, oy, bw, bh};
+  SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
+  SDL_SetRenderDrawColor(r, 0, 0, 0, 150);
+  SDL_RenderFillRect(r, &bg);
+  SDL_SetRenderDrawColor(r, 255, 225, 110, 255);
+  SDL_RenderDebugText(r, ox + 4, oy + 4, l1);
+  SDL_SetRenderDrawColor(r, 220, 220, 220, 255);
+  SDL_RenderDebugText(r, ox + 4, oy + 14, l2);
+  SDL_SetRenderDrawColor(r, 140, 230, 255, 255);
+  for (int i = 0; i < nx; i++) SDL_RenderDebugText(r, ox + 4, oy + 24 + 10 * (float)i, extra[i]);
+
+  SDL_SetRenderScale(r, sx, sy);
+  SDL_SetRenderDrawBlendMode(r, blend);
+  SDL_SetRenderDrawColor(r, cr, cg, cb, ca);
+}
+
+static void write_status(void) {
+  char buf[1024];
+  snprintf(buf, sizeof buf,
+           "frame=%llu\nfps=%.1f\nout=%dx%d\nwindow=%dx%d\nmouse=%.0f,%.0f\n"
+           "draws_tex=%d\ndraws_geo=%d\nverts=%d\ntextures=%d\nscript=%d\npending=%d\n"
+           "first_draw=%.2f,%.2f\n",
+           (unsigned long long)g_frame, g_fps, g_out_w, g_out_h, g_win_w, g_win_h, g_mouse_x,
+           g_mouse_y, g_last_tex, g_last_geo, g_last_verts, g_tex_count, g_script_n, g_pend_n,
+           g_last_first_x, g_last_first_y);
+  scan_status(buf, sizeof buf);
+  write_file_atomic("status.txt", buf);
+}
+
+static bool hmp_RenderPresent(SDL_Renderer *r) {
+  if (!g_renderer) g_renderer = r;
+  if (r == g_renderer) {
+    if (!g_window_id) {
+      SDL_Window *w = SDL_GetRenderWindow(r);
+      if (w) g_window_id = SDL_GetWindowID(w);
+      hmp_log("first frame: renderer %s, window id %u", SDL_GetRendererName(r), g_window_id);
+    }
+    if (g_frame % 30 == 0) {
+      SDL_GetCurrentRenderOutputSize(r, &g_out_w, &g_out_h);
+      SDL_Window *w = SDL_GetRenderWindow(r);
+      if (w) SDL_GetWindowSize(w, &g_win_w, &g_win_h);
+    }
+    Uint64 t = SDL_GetTicksNS();
+    if (!g_fps_t0) {
+      g_fps_t0 = t;
+      g_fps_f0 = g_frame;
+    } else if (t - g_fps_t0 >= 500000000ull) {
+      g_fps = (double)(g_frame - g_fps_f0) * 1e9 / (double)(t - g_fps_t0);
+      g_fps_t0 = t;
+      g_fps_f0 = g_frame;
+    }
+
+    if (g_frame % 6 == 0) poll_cmd_file();
+    script_step();
+
+    // Everything below draws on the window itself.
+    SDL_Texture *target = SDL_GetRenderTarget(r);
+    if (target) SDL_SetRenderTarget(r, NULL);
+    race_end_frame(g_out_w > 0 ? (float)g_out_w / 320.0f : 0);
+    mp_frame(r, g_out_w, g_out_h, g_win_w, g_win_h);
+    if (g_shot_request[0] && !g_shot_with_overlay) {
+      take_shot(r, g_shot_request);
+      g_shot_request[0] = 0;
+    }
+    if (g_overlay) draw_overlay(r);
+    if (g_shot_request[0]) {
+      take_shot(r, g_shot_request);
+      g_shot_request[0] = 0;
+    }
+    if (target) SDL_SetRenderTarget(r, target);
+
+    if (g_dump) { // finished recording the frame just drawn
+      fprintf(g_dump, "# end of frame: %d textured rects, %d geometry calls, %d vertices\n",
+              g_n_tex, g_n_geo, g_n_verts);
+      fclose(g_dump);
+      g_dump = NULL;
+      hmp_log("dump written");
+    }
+    if (g_dump_request) { // record the next frame
+      g_dump_request = 0;
+      char path[1200];
+      snprintf(path, sizeof path, "%s/dumps/frame_%llu.txt", g_home,
+               (unsigned long long)g_frame + 1);
+      g_dump = fopen(path, "w");
+      g_dump_verts = 0;
+      if (g_dump) {
+        fprintf(g_dump, "# Horsey MP draw dump, frame %llu, output %dx%d px, window %dx%d\n",
+                (unsigned long long)g_frame + 1, g_out_w, g_out_h, g_win_w, g_win_h);
+        fprintf(g_dump, "# T tex rect draw | G geometry | R render target | C clear\n");
+        hmp_log("dumping draw calls to %s", path);
+      }
+    }
+
+    g_last_tex = g_n_tex;
+    g_last_geo = g_n_geo;
+    g_last_verts = g_n_verts;
+    g_last_first_x = g_first_x;
+    g_last_first_y = g_first_y;
+    g_n_tex = g_n_geo = g_n_verts = 0;
+    if (g_frame % 30 == 0) write_status();
+    g_frame++;
+  }
+  return SDL_RenderPresent(r);
+}
+DYLD_INTERPOSE(hmp_RenderPresent, SDL_RenderPresent)
+
+// ---------------------------------------------------------------- draw calls
+
+
+// --- Who in the game made a draw call ------------------------------------------------
+// The game keeps frame pointers, so the chain of return addresses tells which game
+// function drew what (the horse drawing code, the UI...). Offsets are from the game
+// image's header, like the addresses in scan.c ("Crispr+OFFSET").
+static uintptr_t g_game_base, g_game_lo, g_game_hi;
+
+static void game_text_range(void) {
+  // Inserted libraries (this mod) can come before the game in dyld's list.
+  const struct mach_header_64 *h = NULL;
+  intptr_t slide = 0;
+  for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+    const struct mach_header_64 *m = (const struct mach_header_64 *)_dyld_get_image_header(i);
+    if (m && m->magic == MH_MAGIC_64 && m->filetype == MH_EXECUTE) {
+      h = m;
+      slide = _dyld_get_image_vmaddr_slide(i);
+      break;
+    }
+  }
+  if (!h) return;
+  const uint8_t *p = (const uint8_t *)(h + 1);
+  for (uint32_t i = 0; i < h->ncmds; i++) {
+    const struct load_command *lc = (const struct load_command *)p;
+    if (lc->cmd == LC_SEGMENT_64) {
+      const struct segment_command_64 *sg = (const struct segment_command_64 *)p;
+      if (!strcmp(sg->segname, "__TEXT")) {
+        g_game_lo = (uintptr_t)(sg->vmaddr + (uint64_t)slide);
+        g_game_hi = g_game_lo + (uintptr_t)sg->vmsize;
+      }
+    }
+    p += lc->cmdsize;
+  }
+  g_game_base = (uintptr_t)h;
+}
+
+uintptr_t hmp_game_base(void) {
+  if (!g_game_hi) game_text_range();
+  return g_game_base;
+}
+
+// Up to max return addresses inside the game, innermost first, as image offsets,
+// with the frame record each was read from (fp may be NULL).
+__attribute__((noinline)) int hmp_game_frames(uint32_t *out, uintptr_t *fp_out, int max) {
+  if (!g_game_hi) return 0;
+  uintptr_t top = (uintptr_t)pthread_get_stackaddr_np(pthread_self());
+  uintptr_t bottom = top - pthread_get_stacksize_np(pthread_self());
+  uintptr_t *fp = (uintptr_t *)__builtin_frame_address(0);
+  int n = 0;
+  for (int depth = 0; depth < 16 && n < max; depth++) {
+    uintptr_t f = (uintptr_t)fp;
+    if (f <= bottom + 64 || f + 16 > top || (f & 7)) break;
+    uintptr_t ra = fp[1];
+#if defined(__arm64__)
+    ra &= 0x0000000fffffffffULL; // strip pointer authentication bits
+#endif
+    if (ra >= g_game_lo && ra < g_game_hi) {
+      if (fp_out) fp_out[n] = f;
+      out[n++] = (uint32_t)(ra - g_game_base);
+    }
+    uintptr_t *next = (uintptr_t *)fp[0];
+    if ((uintptr_t)next <= f) break;
+    fp = next;
+  }
+  return n;
+}
+
+int hmp_game_callers(uint32_t *out, int max) { return hmp_game_frames(out, NULL, max); }
+
+static bool hmp_RenderTexture(SDL_Renderer *r, SDL_Texture *t, const SDL_FRect *src,
+                              const SDL_FRect *dst) {
+  g_n_tex++;
+  bool hide = race_on_texture();
+  if (g_dump) {
+    char a[64], b[64];
+    rect_str(a, sizeof a, src);
+    rect_str(b, sizeof b, dst);
+    fprintf(g_dump, "T tex=%d %dx%d src=%s dst=%s\n", tex_id(t), t ? t->w : 0, t ? t->h : 0, a,
+            b);
+  }
+  return hide ? true : SDL_RenderTexture(r, t, src, dst);
+}
+DYLD_INTERPOSE(hmp_RenderTexture, SDL_RenderTexture)
+
+static bool hmp_RenderGeometryRaw(SDL_Renderer *r, SDL_Texture *t, const float *xy,
+                                  int xy_stride, const SDL_FColor *color, int color_stride,
+                                  const float *uv, int uv_stride, int num_vertices,
+                                  const void *indices, int num_indices, int size_indices) {
+  if (g_n_geo == 0 && xy && num_vertices > 0) {
+    g_first_x = xy[0];
+    g_first_y = xy[1];
+  }
+  g_n_geo++;
+  g_n_verts += num_vertices;
+  if (!indices) map_on_geometry(r, t, xy, xy_stride, color, color_stride, uv, uv_stride, num_vertices);
+  bool hide = !indices && race_on_geometry(t, xy, xy_stride, color, color_stride, uv, uv_stride,
+                                           num_vertices);
+  if (g_dump && xy && num_vertices > 0) {
+    float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
+    for (int i = 0; i < num_vertices; i++) {
+      const float *p = (const float *)((const char *)xy + (size_t)i * (size_t)xy_stride);
+      if (p[0] < x0) x0 = p[0];
+      if (p[0] > x1) x1 = p[0];
+      if (p[1] < y0) y0 = p[1];
+      if (p[1] > y1) y1 = p[1];
+    }
+    const SDL_FColor *c0 = color;
+    fprintf(g_dump, "G tex=%d %dx%d nv=%d ni=%d/%d box=%.1f,%.1f..%.1f,%.1f col=%.2f,%.2f,%.2f,%.2f\n",
+            tex_id(t), t ? t->w : 0, t ? t->h : 0, num_vertices, num_indices, size_indices, x0,
+            y0, x1, y1, c0 ? c0->r : -1.0f, c0 ? c0->g : -1.0f, c0 ? c0->b : -1.0f,
+            c0 ? c0->a : -1.0f);
+    uint32_t ra[8];
+    int nra = hmp_game_callers(ra, 8);
+    fprintf(g_dump, "  ra");
+    for (int i = 0; i < nra; i++) fprintf(g_dump, " %x", ra[i]);
+    fputc('\n', g_dump);
+    // Every vertex, up to a budget per dump: x y [u v] [rgba].
+    for (int i = 0; i < num_vertices && g_dump_verts < 60000; i++, g_dump_verts++) {
+      const float *p = (const float *)((const char *)xy + (size_t)i * (size_t)xy_stride);
+      fprintf(g_dump, "  %.2f %.2f", p[0], p[1]);
+      if (uv) {
+        const float *q = (const float *)((const char *)uv + (size_t)i * (size_t)uv_stride);
+        fprintf(g_dump, "  uv %.4f %.4f", q[0], q[1]);
+      }
+      if (color) {
+        const SDL_FColor *c =
+            (const SDL_FColor *)((const char *)color + (size_t)i * (size_t)color_stride);
+        fprintf(g_dump, "  c %.2f %.2f %.2f %.2f", c->r, c->g, c->b, c->a);
+      }
+      fputc('\n', g_dump);
+    }
+  }
+  if (hide) return true;
+  return SDL_RenderGeometryRaw(r, t, xy, xy_stride, color, color_stride, uv, uv_stride,
+                               num_vertices, indices, num_indices, size_indices);
+}
+DYLD_INTERPOSE(hmp_RenderGeometryRaw, SDL_RenderGeometryRaw)
+
+static bool hmp_SetRenderTarget(SDL_Renderer *r, SDL_Texture *t) {
+  if (g_dump) fprintf(g_dump, "R target=%d %dx%d\n", tex_id(t), t ? t->w : 0, t ? t->h : 0);
+  return SDL_SetRenderTarget(r, t);
+}
+DYLD_INTERPOSE(hmp_SetRenderTarget, SDL_SetRenderTarget)
+
+static bool hmp_RenderClear(SDL_Renderer *r) {
+  if (g_dump) {
+    Uint8 cr, cg, cb, ca;
+    SDL_GetRenderDrawColor(r, &cr, &cg, &cb, &ca);
+    fprintf(g_dump, "C %u,%u,%u,%u\n", cr, cg, cb, ca);
+  }
+  return SDL_RenderClear(r);
+}
+DYLD_INTERPOSE(hmp_RenderClear, SDL_RenderClear)
+
+// ---------------------------------------------------------------- textures / renderer
+
+static SDL_Texture *hmp_CreateTexture(SDL_Renderer *r, Uint32 format, int access, int w, int h) {
+  SDL_Texture *t = SDL_CreateTexture(r, format, access, w, h);
+  TexInfo *e = tex_find(t, true);
+  hmp_log("texture #%d created %dx%d format=%08x access=%d", e ? e->id : -1, w, h, format, access);
+  return t;
+}
+DYLD_INTERPOSE(hmp_CreateTexture, SDL_CreateTexture)
+
+static SDL_Texture *hmp_CreateTextureFromSurface(SDL_Renderer *r, SDL_Surface *s) {
+  SDL_Texture *t = SDL_CreateTextureFromSurface(r, s);
+  TexInfo *e = tex_find(t, true);
+  if (e) e->hash = hash_surface(s);
+  hmp_log("texture #%d from surface %dx%d format=%08x hash=%016llx", e ? e->id : -1,
+        s ? s->w : 0, s ? s->h : 0, s ? s->format : 0, e ? (unsigned long long)e->hash : 0ull);
+  return t;
+}
+DYLD_INTERPOSE(hmp_CreateTextureFromSurface, SDL_CreateTextureFromSurface)
+
+static SDL_Renderer *hmp_CreateRenderer(SDL_Window *w, const char *name) {
+  SDL_Renderer *r = SDL_CreateRenderer(w, name);
+  hmp_log("CreateRenderer(%s) -> %p (%s)", name ? name : "default", (void *)r,
+        r ? SDL_GetRendererName(r) : SDL_GetError());
+  if (r && !g_renderer) g_renderer = r;
+  if (!g_game_hi) game_text_range();
+  return r;
+}
+DYLD_INTERPOSE(hmp_CreateRenderer, SDL_CreateRenderer)
+
+// ---------------------------------------------------------------- save folder
+
+static char *hmp_GetPrefPath(const char *org, const char *app) {
+  if (!g_profile[0]) {
+    char *p = SDL_GetPrefPath(org, app);
+    hmp_log("GetPrefPath(%s, %s) -> %s (NOT redirected: HMP_PROFILE unset)", org, app,
+          p ? p : "(null)");
+    return p;
+  }
+  mkdirs(g_profile);
+  size_t n = strlen(g_profile);
+  char *s = SDL_malloc(n + 2); // the game frees this with SDL_free
+  if (!s) return NULL;
+  memcpy(s, g_profile, n + 1);
+  if (n == 0 || s[n - 1] != '/') {
+    s[n] = '/';
+    s[n + 1] = 0;
+  }
+  hmp_log("GetPrefPath(%s, %s) -> %s", org, app, s);
+  return s;
+}
+DYLD_INTERPOSE(hmp_GetPrefPath, SDL_GetPrefPath)
+
+// ---------------------------------------------------------------- input
+
+static void log_input(const SDL_Event *e, const char *src) {
+  switch (e->type) {
+  case SDL_EVENT_KEY_DOWN:
+    if (!e->key.repeat)
+      hmp_log("%s: key down scancode=%u key=0x%x mod=0x%x", src, e->key.scancode, e->key.key,
+            e->key.mod);
+    break;
+  case SDL_EVENT_KEY_UP:
+    hmp_log("%s: key up scancode=%u", src, e->key.scancode);
+    break;
+  case SDL_EVENT_MOUSE_BUTTON_DOWN:
+  case SDL_EVENT_MOUSE_BUTTON_UP:
+    hmp_log("%s: mouse %u %s at %.1f,%.1f clicks=%u", src, e->button.button,
+          e->button.down ? "down" : "up", e->button.x, e->button.y, e->button.clicks);
+    break;
+  case SDL_EVENT_MOUSE_WHEEL:
+    hmp_log("%s: wheel %.2f,%.2f at %.1f,%.1f", src, e->wheel.x, e->wheel.y, e->wheel.mouse_x,
+          e->wheel.mouse_y);
+    break;
+  case SDL_EVENT_MOUSE_MOTION:
+    if (g_input_log >= 2) hmp_log("%s: motion %.1f,%.1f", src, e->motion.x, e->motion.y);
+    break;
+  case SDL_EVENT_TEXT_INPUT:
+    hmp_log("%s: text '%s'", src, e->text.text ? e->text.text : "");
+    break;
+  case SDL_EVENT_QUIT:
+    hmp_log("%s: quit", src);
+    break;
+  default:
+    break;
+  }
+}
+
+static void track_input(const SDL_Event *e) {
+  switch (e->type) {
+  case SDL_EVENT_KEY_DOWN:
+  case SDL_EVENT_KEY_UP:
+    if (e->key.which) g_kbd_which = e->key.which;
+    break;
+  case SDL_EVENT_MOUSE_MOTION:
+    g_mouse_x = e->motion.x;
+    g_mouse_y = e->motion.y;
+    if (e->motion.which) g_mouse_which = e->motion.which;
+    if (g_pend_n == 0) { // keep queued-move deltas relative to the real cursor
+      g_q_mouse_x = g_mouse_x;
+      g_q_mouse_y = g_mouse_y;
+    }
+    break;
+  case SDL_EVENT_MOUSE_BUTTON_DOWN:
+  case SDL_EVENT_MOUSE_BUTTON_UP:
+    if (e->button.which) g_mouse_which = e->button.which;
+    if (e->button.button >= 1 && e->button.button <= 5) {
+      Uint32 bit = 1u << (e->button.button - 1);
+      if (e->button.down) g_mouse_buttons |= bit;
+      else g_mouse_buttons &= ~bit;
+    }
+    break;
+  default:
+    break;
+  }
+}
+
+static bool hmp_PollEvent(SDL_Event *e) {
+  SDL_Event *out = e;
+  if (!e) { // the game only asks whether an event is waiting
+    for (int i = 0; i < g_pend_n; i++)
+      if (g_pend[i].due <= g_frame) return true;
+    return SDL_PollEvent(NULL);
+  }
+  if (pop_due_event(out)) {
+    track_input(out);
+    if (g_input_log && out->type != SDL_EVENT_MOUSE_MOTION) log_input(out, "injected");
+    return true;
+  }
+  for (;;) {
+    bool got = SDL_PollEvent(e);
+    if (!got) return false;
+    track_input(e);
+    if (g_input_log) log_input(e, "input");
+    if (!mp_event(e)) return true; // the mod's panel and race screen keep their input
+  }
+}
+DYLD_INTERPOSE(hmp_PollEvent, SDL_PollEvent)
+
+// ---------------------------------------------------------------- load / unload
+
+__attribute__((constructor)) static void hmp_load(void) {
+  clock_gettime(CLOCK_MONOTONIC, &g_start);
+  const char *home = getenv("HMP_HOME");
+  if (home && *home) snprintf(g_home, sizeof g_home, "%s", home);
+  else if (!getcwd(g_home, sizeof g_home)) snprintf(g_home, sizeof g_home, "/tmp");
+  size_t n = strlen(g_home);
+  while (n > 1 && g_home[n - 1] == '/') g_home[--n] = 0;
+
+  char dir[1100];
+  snprintf(dir, sizeof dir, "%s/shots", g_home);
+  mkdirs(dir);
+  snprintf(dir, sizeof dir, "%s/dumps", g_home);
+  mkdirs(dir);
+  char logpath[1100];
+  path_in_home(logpath, sizeof logpath, "hook.log");
+  g_log = fopen(logpath, "w");
+  if (g_log) setvbuf(g_log, NULL, _IOLBF, 0);
+
+  const char *profile = getenv("HMP_PROFILE");
+  if (profile) snprintf(g_profile, sizeof g_profile, "%s", profile);
+  const char *ov = getenv("HMP_OVERLAY");
+  if (ov) g_overlay = atoi(ov) != 0;
+  const char *il = getenv("HMP_INPUT_LOG");
+  if (il) g_input_log = atoi(il);
+
+  hmp_log("Horsey MP hook loaded into pid %d", (int)getpid());
+  hmp_log("home %s", g_home);
+  hmp_log("save folder %s", g_profile[0] ? g_profile : "(game default)");
+  const char *script = getenv("HMP_SCRIPT");
+  if (script && *script) {
+    script_add_text(script);
+    hmp_log("start script: %s", script);
+  }
+  // A stale command file from an earlier run must not replay.
+  char cmd[1100];
+  path_in_home(cmd, sizeof cmd, "cmd");
+  unlink(cmd);
+  write_file_atomic("mark", "");
+  const char *care = getenv("HMP_CARE");
+  if (care && *care) race_set_care(race_care_parse(care));
+  mp_init();
+}
+
+__attribute__((destructor)) static void hmp_unload(void) {
+  hmp_log("game exiting after %llu frames", (unsigned long long)g_frame);
+  mp_shutdown();
+  if (g_dump) fclose(g_dump);
+  if (g_log) fclose(g_log);
+}
