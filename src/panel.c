@@ -9,7 +9,7 @@
 
 // UI
 bool g_panel = true;
-float g_panel_right; // where the panel ended, in UI units, on frame g_panel_frame
+float g_panel_box[4]; // the panel as drawn on frame g_panel_frame (UI units)
 uint64_t g_panel_frame;
 bool g_view_on;
 static float g_panel_x0, g_panel_y0, g_panel_x1, g_panel_y1; // output px, last frame
@@ -27,8 +27,9 @@ static bool g_mouse_down; // the left button is held (dragging the scroll bar or
 static bool g_scroll_drag;
 static float g_scroll_grab; // where on the thumb it was taken (UI units)
 float g_panel_ox = -1, g_panel_oy = -1; // dragged panel position (UI units; <0 default)
-static bool g_panel_drag;
+static bool g_panel_drag, g_panel_moved;  // the title bar is held; it has moved since
 static float g_panel_gx, g_panel_gy; // grab offset inside the title bar (UI units)
+static float g_panel_dx, g_panel_dy; // where the mouse took it (UI units)
 static int64_t g_copied_ms; // a Copy button says "Copied!" for a moment
 static const char *g_copied_what;
 bool g_sel;             // a horse is picked for its inspect card
@@ -1145,8 +1146,9 @@ static bool copy_button(float x, float y, const char *what, bool enabled) {
   return hit;
 }
 
-// Header bar action buttons, right-aligned (online and offline).
-static void header_buttons(float x, float y, float w, bool online) {
+// Header bar action buttons, right-aligned (online and offline); Map and ? only when
+// they fit right of left (the end of the title).
+static void header_buttons(float x, float y, float w, bool online, float left) {
   float rx = x + w;
   float hw = ui_text_w(8, "Hide") + 10;
   rx -= hw;
@@ -1168,12 +1170,14 @@ static void header_buttons(float x, float y, float w, bool online) {
   if (ui_hover(rx, y + 3, sw, 12))
     ui_tooltip(sound_muted() ? "The game is muted. Click for sound." : "Click to mute the game (and the chimes).");
   float mw = ui_text_w(8, "Map") + 10;
+  if (rx - mw - 4 < left) return;
   rx -= mw + 4;
   if (ui_button(rx, y + 3, mw, 12, "Map", wm_open(), wm_available())) wm_toggle();
   if (ui_hover(rx, y + 3, mw, 12))
     ui_tooltip(wm_available() ? "World map (M): places, wild animals and friends. Click a place to travel, right-click for a waypoint."
                               : "The world map is not known in this game build.");
   float qw = 14;
+  if (rx - qw - 4 < left) return;
   rx -= qw + 4;
   ui_button(rx, y + 3, qw, 12, "?", false, true);
   if (ui_hover(rx, y + 3, qw, 12))
@@ -1184,8 +1188,8 @@ static void header_buttons(float x, float y, float w, bool online) {
 // join, what to do now, the tabs. Returns where the tab's content starts.
 static float panel_top(float x0, float y0, float pw) {
   float x = x0 + 8, w = pw - 16, y = y0;
-  ui_text_shadow(x, y + 5, 10, rgb(255, 255, 255), "HORSEY MP");
-  header_buttons(x, y, w, true);
+  float tw0 = ui_text_shadow(x, y + 5, 10, rgb(255, 255, 255), "HORSEY MP");
+  header_buttons(x, y, w, true, x + tw0 + 4);
   y += 23;
   char money[24] = "";
   if (g_me.money >= 0) snprintf(money, sizeof money, "$%d", g_me.money);
@@ -2356,6 +2360,12 @@ static float any_top(float x0, float y0, float pw) {
   return g_mode == MODE_OFF ? offline_top(x0, y0, pw) : panel_top(x0, y0, pw);
 }
 
+float panel_dodge(float x, float y, float w, float h, float gap) {
+  const float *b = g_panel_box;
+  if (g_panel_frame + 2 < g_frame_n || y >= b[3] || y + h <= b[1]) return x;
+  return map_dodge(x, w, b[0], b[2], gap, ui_width());
+}
+
 static void draw_panel(SDL_Renderer *r) {
   ui_mouse(g_mouse_x, g_mouse_y);
   ui_begin(r, g_out_w, g_out_h, g_click, g_click_x, g_click_y);
@@ -2363,9 +2373,10 @@ static void draw_panel(SDL_Renderer *r) {
   float mx = g_mouse_x / ui_scale(), my = g_mouse_y / ui_scale();
   if (g_panel_drag && !g_mouse_down) {
     g_panel_drag = false;
-    cfg_save();
+    if (g_panel_moved) cfg_save(); // a click on the bar alone leaves the panel where it was
   }
-  if (g_panel_drag) {
+  if (g_panel_drag && !g_panel_moved && fabsf(mx - g_panel_dx) + fabsf(my - g_panel_dy) > 3) g_panel_moved = true;
+  if (g_panel_drag && g_panel_moved) {
     g_panel_ox = mx - g_panel_gx;
     g_panel_oy = my - g_panel_gy;
   }
@@ -2395,18 +2406,21 @@ static void draw_panel(SDL_Renderer *r) {
     ytab -= y0 - ny;
     y0 = ny;
   }
-  g_panel_right = x0 < W * 0.5f ? x0 + pw : 0; // other boxes keep clear of it when on the left
+  // other boxes keep clear of it
+  g_panel_box[0] = x0, g_panel_box[1] = y0, g_panel_box[2] = x0 + pw, g_panel_box[3] = y0 + h;
   g_panel_frame = g_frame_n;
-  map_panel_at(g_panel_right * ui_scale());
+  float k = ui_scale();
+  map_panel_at(x0 * k, y0 * k, (x0 + pw) * k, (y0 + h) * k);
   ui_box(x0, y0, pw, h, C_BAND, 18);
   any_top(x0, y0, pw);
   // drag the panel by any empty part of its blue header strip (header buttons clicked first)
   if (ui_area(x0, y0, pw, 18)) {
     g_panel_drag = true;
+    g_panel_moved = false;
     g_panel_gx = mx - x0;
     g_panel_gy = my - y0;
-    g_panel_ox = x0;
-    g_panel_oy = y0;
+    g_panel_dx = mx;
+    g_panel_dy = my;
   }
   if (g_scroll_max > 0) ui_clip(x0 + 1, ytab, pw - 2, view_h);
   panel_tab(x, ytab - g_scroll, cw);
@@ -2444,7 +2458,7 @@ static float offline_top(float x0, float y0, float pw) {
   float tw0 = ui_text_shadow(x, y + 5, 10, rgb(255, 255, 255), "HORSEY MP");
   ui_rect(x + tw0 + 6, y + 7, 5, 5, rgb(255, 120, 120));
   ui_text(x + tw0 + 14, y + 6, 8, rgb(225, 243, 255), "offline");
-  header_buttons(x, y, w, false);
+  header_buttons(x, y, w, false, x + tw0 + 14 + ui_text_w(8, "offline") + 4);
   y += 24;
   static bool editing;
   ui_text(x, y + 3, 8, C_DIM, "Your name");

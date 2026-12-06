@@ -272,7 +272,26 @@ static void fuzz_map(void) {
   CHECK(accepted > 0);
 }
 
+// Boxes keep clear of the panel on whichever side it is not.
+static void test_dodge(void) {
+  // the panel on the left (10..314 of 1000): a box over it goes to its right
+  CHECK(map_dodge(100, 50, 10, 314, 4, 1000) == 318);
+  CHECK(map_dodge(400, 50, 10, 314, 4, 1000) == 400); // clear of it: stays
+  CHECK(map_dodge(258, 50, 10, 314, 4, 1000) == 318); // just touching the gap
+  // on the right (680..984): to its left
+  CHECK(map_dodge(700, 50, 680, 984, 4, 1000) == 626);
+  CHECK(map_dodge(600, 50, 680, 984, 4, 1000) == 600);
+  // the panel in the middle, no room on its own side: the other side
+  CHECK(map_dodge(300, 400, 200, 504, 6, 1000) == 510); // left of 200-6-400 is off screen
+  CHECK(map_dodge(500, 400, 450, 754, 6, 1000) == 44);  // right of 760+400 is off screen
+  // no room either side: kept on screen
+  CHECK(map_dodge(100, 400, 300, 700, 6, 1000) == 2);
+  // no panel
+  CHECK(map_dodge(100, 50, 0, 0, 4, 1000) == 100);
+}
+
 void test_map(void) {
+  test_dodge();
   test_round_trip();
   test_short_buffers();
   test_bad_values();

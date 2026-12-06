@@ -931,8 +931,7 @@ static void edge_pill(float sx, float sy, float W, float H, Rgba bg, Rgba fg, co
   float w = ui_text_w(8, t) + 6, x = ex - w / 2, y = ey - 4;
   if (x < 2) x = 2;
   if (x + w > W - 2) x = W - 2 - w;
-  if (g_panel_frame + 2 >= g_frame_n && g_panel_right > 0 && x < g_panel_right + 4 && y + 10 > H * 0.155f)
-    x = g_panel_right + 4;
+  x = panel_dodge(x, y - 2, w, 12, 4);
   for (int tries = 0; tries < 12; tries++) { // a free spot: down (or up at the bottom) a line at a time
     bool clash = false;
     for (int j = 0; j < g_npills && !clash; j++)

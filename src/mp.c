@@ -1148,6 +1148,14 @@ bool mp_command(const char *cmd, const char *rest) {
     ev.button.y = (float)a2;
     bool used = mp_event(&ev);
     hmp_log("mp: tap at %s,%d %s", arg, a2, used ? "used by the mod" : "not used");
+  } else if (!strcmp(sub, "up")) { // mp up X Y: the left button let go at window X, Y (after mp tap)
+    SDL_Event ev;
+    memset(&ev, 0, sizeof ev);
+    ev.type = SDL_EVENT_MOUSE_BUTTON_UP;
+    ev.button.button = SDL_BUTTON_LEFT;
+    ev.button.x = (float)atof(arg);
+    ev.button.y = (float)a2;
+    mp_event(&ev);
   } else if (!strcmp(sub, "trade")) { // mp trade NAME | mp trade none
     trade_stop();
     for (int i = 0; i < g_st.n; i++)

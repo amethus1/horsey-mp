@@ -781,10 +781,7 @@ void draw_trade(SDL_Renderer *r, bool click) {
   ui_begin(r, g_out_w, g_out_h, click, g_click_x, g_click_y);
   float W = ui_width(), H = ui_height(), bw = 400, x0 = (W - bw) / 2, y0 = 30;
   // clear of the panel, when it is open and there is room beside it
-  if (g_panel_frame + 2 >= g_frame_n && x0 < g_panel_right + 6) {
-    float right = W - bw - 6;
-    x0 = g_panel_right + 6 < right ? g_panel_right + 6 : right > x0 ? right : x0;
-  }
+  x0 = panel_dodge(x0, 0, bw, H, 6);
   ui_set_dry(true);
   float h = trade_body(t, x0, y0, bw) - y0;
   ui_set_dry(false);

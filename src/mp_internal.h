@@ -290,7 +290,9 @@ const char *place_name(int p);
 // ---------------------------------------------------------------- panel.c
 // the panel and the mod's other boxes
 extern bool g_panel;
-extern float g_panel_right;
+extern float g_panel_box[4]; // the panel as drawn on frame g_panel_frame: x0, y0, x1, y1 (UI units)
+// x for a box (UI units) that keeps clear of the panel when it is open and beside it.
+float panel_dodge(float x, float y, float w, float h, float gap);
 extern uint64_t g_panel_frame;
 extern bool g_view_on;
 extern float g_click_x, g_click_y;

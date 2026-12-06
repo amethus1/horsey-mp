@@ -253,11 +253,21 @@ static void draw_trucks(SDL_Renderer *r) {
   SDL_SetRenderDrawColor(r, cr, cg, cb, ca);
 }
 
-static float g_panel_px;   // the mod's panel's right edge, in output px, as drawn on frame g_panel_at
+static float g_panel_px[4]; // the mod's panel: x0, y0, x1, y1 in output px, as drawn on frame g_panel_at
 static uint64_t g_panel_at;
-void map_panel_at(float right_px) {
-  g_panel_px = right_px;
+void map_panel_at(float x0, float y0, float x1, float y1) {
+  g_panel_px[0] = x0, g_panel_px[1] = y0, g_panel_px[2] = x1, g_panel_px[3] = y1;
   g_panel_at = hmp_frame();
+}
+
+float map_dodge(float x, float w, float px0, float px1, float gap, float W) {
+  if (px1 <= px0 || x >= px1 + gap || x + w <= px0 - gap) return x;
+  float right = px1 + gap, left = px0 - gap - w;
+  bool go_right = px0 + px1 < W; // the panel is on the left
+  if (go_right && right + w > W - 2 && left >= 2) go_right = false;
+  else if (!go_right && left < 2 && right + w <= W - 2) go_right = true;
+  if (go_right) return right + w > W - 2 ? W - 2 - w : right;
+  return left < 2 ? 2 : left;
 }
 
 static SDL_FRect g_lab[MAX_REMOTE]; // labels drawn this frame, so the next go above
@@ -287,9 +297,9 @@ static void label(SDL_Renderer *r, float cx, float bottom, const char *name, con
   if (x + w > (float)ow - 2) x = (float)ow - 2 - w;
   if (y < 2) y = 2;
   if (y + hgt > (float)oh - 2) y = (float)oh - 2 - hgt;
-  // a label at the window's edge stays clear of the open panel (it starts 15.5% down)
-  if (edge && g_panel_px > 0 && g_panel_at + 2 >= hmp_frame() && x < g_panel_px + 4 && y + hgt > (float)oh * 0.155f)
-    x = g_panel_px + 4;
+  // a label at the window's edge stays clear of the open panel
+  if (edge && g_panel_at + 2 >= hmp_frame() && y < g_panel_px[3] && y + hgt > g_panel_px[1])
+    x = map_dodge(x, w, g_panel_px[0], g_panel_px[2], 4, (float)ow);
   // over another player's label (trucks parked together): go above it, or below it
   // when there is no room above
   float y_was = y;

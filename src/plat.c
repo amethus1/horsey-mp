@@ -86,9 +86,13 @@ bool plat_write_mem(uint64_t addr, const void *in, size_t n) {
 #include <dlfcn.h>
 #include <errno.h>
 #include <sys/stat.h>
+#include <pthread.h>
+#include <spawn.h>
+#include <stdint.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+extern char **environ;
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
 #include <mach/mach.h>
@@ -236,23 +240,25 @@ bool plat_copy_file(const char *from, const char *to) {
   if (!ok) unlink(tmp);
   return ok;
 }
+// open (or xdg-open) shows the folder; posix_spawn, not fork, as the game has threads.
+// A thread waits for it so it leaves no zombie.
+static void *reap_child(void *arg) {
+  waitpid((pid_t)(intptr_t)arg, NULL, 0);
+  return NULL;
+}
 bool plat_open_dir(const char *path) {
   if (!path || !*path) return false;
-  pid_t p = fork();
-  if (p < 0) return false;
-  if (p == 0) {
-    pid_t p2 = fork();
-    if (p2 == 0) {
+  pid_t pid;
 #ifdef __APPLE__
-      execl("/usr/bin/open", "open", path, (char *)NULL);
+  char *const argv[] = {"open", (char *)path, NULL};
+  if (posix_spawn(&pid, "/usr/bin/open", NULL, NULL, argv, environ)) return false;
 #else
-      execlp("xdg-open", "xdg-open", path, (char *)NULL);
+  char *const argv[] = {"xdg-open", (char *)path, NULL};
+  if (posix_spawnp(&pid, "xdg-open", NULL, NULL, argv, environ)) return false;
 #endif
-      _exit(127);
-    }
-    _exit(0);
-  }
-  waitpid(p, NULL, 0);
+  pthread_t t;
+  if (!pthread_create(&t, NULL, reap_child, (void *)(intptr_t)pid)) pthread_detach(t);
+  else waitpid(pid, NULL, 0);
   return true;
 }
 #endif

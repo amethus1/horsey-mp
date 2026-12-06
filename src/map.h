@@ -41,7 +41,11 @@ typedef struct {
   bool on_map; // false: parked in a place (where they were last seen on the map)
 } MapOther;
 int map_others(MapOther *out, int max);
-// The panel is open this frame, out to right_px (output px): labels at the edge keep clear.
-void map_panel_at(float right_px);
+// The panel is open this frame, over x0..x1, y0..y1 (output px): labels at the edge keep clear.
+void map_panel_at(float x0, float y0, float x1, float y1);
+// Where a box w wide at x goes to keep clear of a panel over px0..px1 (a gap beside it), on a
+// screen W wide: beside the panel on the side with more room (the other if that one is too
+// narrow), or x if it does not overlap.
+float map_dodge(float x, float w, float px0, float px1, float gap, float W);
 // Boxes of the map labels drawn this frame (output px), so other edge pills avoid them.
 int map_edge_boxes(SDL_FRect *out, int max);
