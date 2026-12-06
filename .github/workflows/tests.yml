@@ -1,0 +1,24 @@
+name: tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  unit:
+    # No game and no SDL here: the tests stub them (tests/stubs.c).
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compile every source file (syntax and warnings; the mod itself links against the game's SDL3)
+        run: clang -fsyntax-only -std=gnu11 -Wall -Wextra -Wno-unused-parameter -arch arm64 -mmacosx-version-min=14.6 src/*.c tools/relay/relay.c
+
+      - name: Unit tests (AddressSanitizer + UBSan)
+        run: make test
+
+      - name: Longer fuzz, new seed each run
+        run: HMP_FUZZ_ITERS=300000 HMP_FUZZ_SEED=${{ github.run_id }} make test

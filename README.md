@@ -275,6 +275,10 @@ runs another race, `tools/race_test.sh quit` closes them. The copies' saves are
 seeded from the copy `build/run/dev` (`SEED=dev`), which is parked beside the race
 track; use `SEED=NAME` for another copy parked there.
 
+**Unit tests:** `make test` builds and runs the tests in `tests/` (codecs, the session on
+the wire, trades, the betting pool, and a fuzz loop over every decoder) with AddressSanitizer
+and UBSan; no game or SDL needed, and CI runs them on every push.
+
 ### Limits
 
 - The Paddock entry drags at fixed spots (the corral, the signs), measured on a
@@ -331,6 +335,7 @@ in their own lane. Each horse is told apart by the game's own object for it.
 | `src/cargo.c` | what is inside the truck: the trailer's animals and the tools, packing and rebuilding animals |
 | `src/net.c` | UDP sockets, and the relay client |
 | `tools/relay/relay.c` | the relay server: rooms with codes, passes packets on |
+| `tests/` | unit tests and fuzzing of the pure logic (`make test`) |
 
 `src/scan.c` is a memory scanner that runs inside the game. It snapshots the game's
 memory and narrows candidates with filters (unchanged, increased, delta…) while the
