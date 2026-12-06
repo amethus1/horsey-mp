@@ -10,7 +10,7 @@
 //   scan ptrs ADDR [RANGE]         find 8-byte pointers to ADDR-RANGE..ADDR (to locate
 //                                  the object that holds ADDR and a stable path to it)
 //   peek ADDR [BYTES]              log memory at ADDR as hex, f32 and pointers
-//   watch ADDR TYPE [LABEL]        show a live value on the overlay (TYPE f32|f64|i32|u64)
+//   watch ADDR TYPE [LABEL]        show a live value on the overlay ("overlay 1"; TYPE f32|f64|i32|u64)
 //   poke ADDR TYPE VALUE           write a value (TYPE f32|i32), for testing what it does
 //
 // ADDR is hex ("76c93a4f28") or a pointer path that survives restarts:

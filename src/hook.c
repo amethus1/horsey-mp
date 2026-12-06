@@ -16,7 +16,7 @@
 //   HMP_HOME       folder for this copy: hook.log, status.txt, shots/, dumps/, cmd
 //   HMP_PROFILE    folder handed to the game as its save folder
 //   HMP_SCRIPT     commands to run at start, separated by ';'
-//   HMP_OVERLAY    0 hides the overlay (default 1)
+//   HMP_OVERLAY    1 shows the developer overlay (fps, frame, watches; default 0)
 //   HMP_INPUT_LOG  0 off, 1 keys and clicks (default), 2 also mouse motion
 //   HMP_CARE       horse care: all, or any of food,rest,age (see src/race.h)
 //
@@ -71,7 +71,7 @@ static void hmp_ensure_loaded(void);
 static FILE *g_log;
 static char g_home[1024];
 static char g_profile[1024];
-static int g_overlay = 1;
+static int g_overlay = 0; // the developer overlay, bottom right (HMP_OVERLAY, "overlay 1")
 static int g_input_log = 1;
 static uint64_t g_start_ns;
 
