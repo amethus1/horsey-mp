@@ -7,6 +7,7 @@
 #include "race.h"
 
 #include "font.h"
+#include "game.h"
 #include "hmp.h"
 
 #include <math.h>
@@ -15,6 +16,44 @@
 #include <ctype.h>
 #include <string.h>
 
+#if defined(_WIN32)
+// The Steam build for Windows (Horsey.exe, x64): return addresses from Horsey.exe's
+// image base, found with the draw dumps the same way. The game's draw helpers come
+// first in each chain, so the sites are the race screen's own calls. Its Win? button
+// is drawn in two calls (body, then arrow tip), so it has two sites.
+enum {
+  S_LANE_LINE = 0xb88aa,
+  S_START_LINE = 0xb8b2d,
+  S_FINISH_POST = 0xb8be8, // the white finish line (the post's top is +b8c08)
+  S_HORSES = 0xb8e37,
+  S_LANE_NAME = 0xb911a,
+  S_LANE_NAME2 = 0xb9182,
+  S_WIN_BUTTON = 0xb9aac,
+  S_WIN_ARROW = 0xb9aeb,
+  S_PLACE_LABEL = 0xb96e4,
+  S_TICKET = 0xba5a6,
+  S_PRIZE = 0xba376, // the "Prize $500" box (own horse entered)
+  S_BOOTH = 0xbab6a,
+  S_RACE_BUTTON = 0xbb37f,
+  S_CURSOR = 0xbed00,
+  S_OLD_START = 0x2f4df,  // the Old Abandoned Track: its start line
+  S_OLD_FINISH = 0x2f575, // its white finish line (the post's top is +2f598)
+  S_OLD_HORSE = 0xfaedc,  // horses on the track or in the trailer (the Paddock's too)
+  S_OLD_NAME = 0x2f7a4,
+  S_OLD_BUTTON = 0xbebb4, // the screen's caller: the track's function jumps to the
+                          // button code at its end, so its buttons show this frame
+                          // right after S_BUTTON_BODY
+  S_BUTTON_BODY = 0xee704,
+  S_MAP_TILES = 0x14f05c,
+  S_PADDOCK = 0x6d41e, // the Paddock screen's call of its corral fence
+  S_HORSE_BODY_A = 0xe0080, // the horse function's two calls of its body function,
+  S_HORSE_BODY_B = 0xe00f9, // with the horse object in rbx
+  S_HORSE_COAT = 0xdf3db,
+  S_HORSE_CLOTH = 0xdf68d,
+  S_HORSE_DIGIT = 0xdf6f1,
+  S_MAP_HORSE = 0, // test aid only (Mac)
+};
+#else
 enum {
   S_LANE_LINE = 0x8310,    // race screen: the 4 yellow lane lines (2 triangles each)
   S_START_LINE = 0x8428,   // thick white start line
@@ -55,7 +94,10 @@ enum {
                            // horses only)
   S_HORSE_CLOTH = 0x321a0, // its saddle cloth, in the horse's colour
   S_HORSE_DIGIT = 0x321fc, // the lane number on the cloth (font texture)
+  S_WIN_ARROW = S_WIN_BUTTON, // one call draws the whole button
+  S_MAP_HORSE = 0x38670,      // a horse on the map (test aid only)
 };
+#endif
 
 static const uint32_t k_sites[] = {S_LANE_LINE,  S_START_LINE,  S_FINISH_POST, S_HORSES,
                                    S_LANE_NAME,  S_WIN_BUTTON,  S_PLACE_LABEL, S_TICKET, S_PRIZE,
@@ -67,11 +109,18 @@ static const uint32_t k_sites[] = {S_LANE_LINE,  S_START_LINE,  S_FINISH_POST, S
 
 int hmp_game_frames(uint32_t *out, uintptr_t *fp, int max); // hook.c
 uintptr_t hmp_game_base(void);                // hook.c
+uint64_t hmp_game_rbx_at(uint32_t ra);        // hook.c (Windows)
 
 static int g_build_ok = -1; // -1 unknown, 0 unsupported build, 1 ok
 
 static bool race_check_build(void) {
-#if !defined(__aarch64__)
+#if defined(_WIN32)
+  if (g_build_ok < 0) {
+    g_build_ok = game_build_known();
+    if (g_build_ok) hmp_log("race: game build recognised");
+  }
+  return g_build_ok == 1;
+#elif !defined(__aarch64__)
   // the offsets are the Apple-silicon game's: off on every other build (Windows, Intel)
   if (g_build_ok < 0) hmp_log("race: the race offsets are for the Apple-silicon game; racing is off");
   g_build_ok = 0;
@@ -98,6 +147,19 @@ static bool has(const uint32_t *ra, int n, uint32_t site) {
   for (int i = 0; i < n; i++)
     if (ra[i] == site) return true;
   return false;
+}
+
+// A button of the Old track's (Race!, Restart, MAP): its coloured body.
+static bool old_button(const uint32_t *ra, int n) {
+#if defined(_WIN32)
+  // The track's function ends in a jump to the button code, so a button's body is
+  // drawn with the scene's caller right after the body site.
+  for (int i = 0; i + 1 < n; i++)
+    if (ra[i] == S_BUTTON_BODY) return ra[i + 1] == S_OLD_BUTTON;
+  return false;
+#else
+  return has(ra, n, S_OLD_BUTTON) && has(ra, n, S_BUTTON_BODY);
+#endif
 }
 
 // ---------------------------------------------------------------- this frame
@@ -202,6 +264,13 @@ static void box_of(const float *xy, int stride, int nv, float *x0, float *y0, fl
 // The horse a draw call belongs to: the object its body function was called with.
 // 0 for calls the horse loop makes outside the body (dust), which follow their horse.
 static uint64_t horse_key(const uint32_t *ra, const uintptr_t *fp, int n) {
+#if defined(_WIN32)
+  // no frame records on Windows: the horse function keeps the horse in rbx
+  (void)fp;
+  for (int i = 0; i < n; i++)
+    if (ra[i] == S_HORSE_BODY_A || ra[i] == S_HORSE_BODY_B) return hmp_game_rbx_at(ra[i]);
+  return 0;
+#endif
   for (int i = 0; i < n; i++) {
     if ((ra[i] == S_HORSE_BODY_A || ra[i] == S_HORSE_BODY_B) && fp[i]) {
       uint64_t key;
@@ -313,7 +382,7 @@ bool race_on_geometry(SDL_Texture *t, const float *xy, int xy_stride, const SDL_
   }
   float x0, y0, x1, y1;
   if (!g_seen_map && has(ra, n, S_MAP_TILES)) g_seen_map = true;
-  bool ow = has(ra, n, 0x38670); // a horse on the map (test aid only)
+  bool ow = S_MAP_HORSE && has(ra, n, S_MAP_HORSE); // a horse on the map (test aid only)
   if (ow || has(ra, n, S_HORSE_BODY_A) || has(ra, n, S_HORSE_BODY_B)) { // any horse, any screen
     static uint64_t s_ow;
     uint64_t key = ow ? (1ull << 63) | ++s_ow : horse_key(ra, fp, n);
@@ -349,7 +418,7 @@ bool race_on_geometry(SDL_Texture *t, const float *xy, int xy_stride, const SDL_
     add_letter(g_old_lab, &g_nold_lab, LOCAL_MAX_LANES, xy, xy_stride, uv, uv_stride, nv);
   } else if (has(ra, n, S_LANE_NAME) || has(ra, n, S_LANE_NAME2)) {
     add_letter(g_main_lab, &g_nmain_lab, 16, xy, xy_stride, uv, uv_stride, nv);
-  } else if (has(ra, n, S_OLD_BUTTON) && has(ra, n, S_BUTTON_BODY)) {
+  } else if (old_button(ra, n)) {
     Rgba c = to_rgba(color);
     box_of(xy, xy_stride, nv, &x0, &y0, &x1, &y1);
     if (c.g > 200 && c.r < 100 && g_nobtn < 8) {
@@ -393,7 +462,7 @@ bool race_on_geometry(SDL_Texture *t, const float *xy, int xy_stride, const SDL_
     box_of(xy, xy_stride, nv, &x0, &y0, &x1, &y1);
     g_seen_ticket = true;
     g_ticket_y = y0;
-  } else if (has(ra, n, S_WIN_BUTTON)) {
+  } else if (has(ra, n, S_WIN_BUTTON) || has(ra, n, S_WIN_ARROW)) {
     Rgba c = to_rgba(color);
     box_of(xy, xy_stride, nv, &x0, &y0, &x1, &y1);
     float cy = (y0 + y1) / 2;
@@ -967,10 +1036,17 @@ bool pose_decode(const uint8_t *buf, int len, HorsePose *h) {
 // in days (sleeps) at +0x1ec and the age it is too old to race at, +0x1f0; at +0x1f5 a
 // byte set when it wakes up hungry (cleared by eating hay), at +0x1f6 one set when it
 // has raced (cleared by sleeping; the game only lets a tired horse sleep).
+#if defined(_WIN32) // Windows: an MSVC std::string (32 bytes) at +0x188, the rest +0x10
+#define HORSE_NAME 0x188
+#define HORSE_AGE 0x1fc
+#define HORSE_MAX_AGE 0x200
+#define HORSE_FLAGS 0x204
+#else
 #define HORSE_NAME 0x180
 #define HORSE_AGE 0x1ec
 #define HORSE_MAX_AGE 0x1f0
 #define HORSE_FLAGS 0x1f4 // bytes: +1 hungry, +2 tired
+#endif
 static int g_care;
 
 void race_set_care(int mask) {

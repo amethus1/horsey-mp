@@ -489,8 +489,11 @@ static void run_command(char *line) {
       queue_motion(now + 2 + (Uint64)(hold + i), x1 + (x2 - x1) * t, y1 + (y2 - y1) * t,
                    g_mouse_buttons | 1u); // left button held
     }
-    queue_button(now + 3 + (Uint64)(hold + steps), SDL_BUTTON_LEFT, false);
-    g_wait_frame = now + 5 + (Uint64)(hold + steps);
+    // rest at the end before letting go: a thing let go while moving is thrown
+    queue_button(now + 15 + (Uint64)(hold + steps), SDL_BUTTON_LEFT, false);
+    g_wait_frame = now + 17 + (Uint64)(hold + steps);
+  } else if (!strcmp(cmd, "inputlog")) { // inputlog N: 0 off, 1 buttons and keys, 2 everything
+    g_input_log = atoi(rest);
   } else if (!strcmp(cmd, "wheel")) {
     SDL_Event e;
     memset(&e, 0, sizeof e);
@@ -889,6 +892,34 @@ __attribute__((noinline)) int hmp_game_frames(uint32_t *out, uintptr_t *fp_out, 
 
 int hmp_game_callers(uint32_t *out, int max) { return hmp_game_frames(out, NULL, max); }
 
+#ifdef _WIN32
+// The game's rbx in its frame that returns to image offset ra (0 if not on the stack):
+// the stack is unwound from here, frame by frame, from the unwind tables (each
+// function's saved registers are put back on the way). Windows only: the Mac code
+// reads what it needs from the frame records instead.
+__attribute__((noinline)) uint64_t hmp_game_rbx_at(uint32_t ra) {
+  if (!g_game_hi) return 0;
+  CONTEXT ctx;
+  RtlCaptureContext(&ctx);
+  for (int depth = 0; depth < 40; depth++) {
+    DWORD64 base = 0;
+    PRUNTIME_FUNCTION fn = RtlLookupFunctionEntry(ctx.Rip, &base, NULL);
+    if (fn) {
+      void *handler_data = NULL;
+      DWORD64 establisher = 0;
+      RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, ctx.Rip, fn, &ctx, &handler_data, &establisher, NULL);
+    } else { // a leaf function: its return address is on top of the stack
+      ctx.Rip = *(const DWORD64 *)ctx.Rsp;
+      ctx.Rsp += 8;
+    }
+    if (!ctx.Rip) return 0;
+    if (ctx.Rip >= g_game_lo && ctx.Rip < g_game_hi && (uint32_t)(ctx.Rip - g_game_base) == ra)
+      return ctx.Rbx;
+  }
+  return 0;
+}
+#endif
+
 static bool hmp_RenderTexture(SDL_Renderer *r, SDL_Texture *t, const SDL_FRect *src,
                               const SDL_FRect *dst) {
   HOOK_ENTRY();
@@ -1075,6 +1106,7 @@ static void log_input(const SDL_Event *e, const char *src) {
     hmp_log("%s: quit", src);
     break;
   default:
+    if (g_input_log >= 2) hmp_log("%s: event %x", src, (unsigned)e->type);
     break;
   }
 }
