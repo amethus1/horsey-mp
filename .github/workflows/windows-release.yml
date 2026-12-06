@@ -43,7 +43,7 @@ jobs:
           mkdir -p build/tests
           gcc -std=gnu11 -O1 -Wall -Wno-unused-parameter -Isrc -o build/tests/hmp_tests.exe \
             tests/*.c src/race.c src/font.c src/cargo.c src/view.c src/scan.c src/plat.c \
-            src/proto.c src/session.c src/records.c src/panel.c src/genes.c -lm -lws2_32
+            src/proto.c src/session.c src/records.c src/panel.c src/genes.c src/sound.c -lm -lws2_32
           ./build/tests/hmp_tests.exe
 
       - name: Check the package
