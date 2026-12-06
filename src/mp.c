@@ -331,14 +331,15 @@ static void update_me(void) {
       if (n && !g_role_chosen) g_me.racer = 1;
     }
   }
-  // at the old track the mod puts the horses out itself, so being there with one counts
-  if (L->course == COURSE_OLD && L->trailer_horse && !g_role_chosen) g_me.racer = 1;
+  // at the old track the mod puts the horses out itself (if asked to), so being there
+  // with one counts
+  if (g_auto_enter && L->course == COURSE_OLD && L->trailer_horse && !g_role_chosen) g_me.racer = 1;
   // ...as many as raced there last time
   if (L->course == COURSE_OLD && L->running && L->own_n > 0 && !g_old_want_set) g_old_want = L->own_n;
   bool lanes_ok = g_me.nh > 0;
   for (int k = 0; k < g_me.nh; k++) lanes_ok &= g_me.lane[k] < L->lanes;
   // still putting horses out of the trailer: not ready until they are all out
-  bool placing = L->course == COURSE_OLD && L->trailer_horse && L->own_n < g_old_want;
+  bool placing = g_auto_enter && L->course == COURSE_OLD && L->trailer_horse && L->own_n < g_old_want;
   g_me.ready = g_me.racer && lanes_ok && L->on_track && !L->running && !placing;
   g_me.placing = placing;
   g_me.where = L->on_map ? WHERE_MAP : !L->on_track ? WHERE_ELSEWHERE
@@ -414,11 +415,14 @@ static void travel_step(int64_t now) {
   g_travel = -1;
 }
 
-// The main track: a racer with no horse entered is taken to the Paddock, where the mod
+// Entering horses for the player, only when asked to (Options: Enter horses, or
+// HMP_AUTOENTER=1): off, the mod never moves a horse or the truck by itself. At the
+// main track a racer with no horse entered is taken to the Paddock, where the mod
 // drags a horse from the trailer into the corral (the game's $25 entry, as the player
 // would) and goes back to the track. Twice at most per visit to the track; in the
-// Paddock it only acts when it brought the player there.
-bool g_auto_enter = true;
+// Paddock it only acts when it brought the player there. At the old track it puts the
+// horses on the start line (race_actions).
+bool g_auto_enter;
 static int g_enter_trips, g_enter_drags;
 static int64_t g_enter_ms;
 
@@ -474,12 +478,12 @@ static void race_actions(int64_t now) {
   }
   // The Old Abandoned Track sends the horses back to the trailer after every race: put
   // them on the start line again (a drag each, as the player would), as many as raced
-  // last time, ready for the next one.
+  // last time, ready for the next one (when the player asked the mod to enter horses).
   static int64_t s_place_ms;
   bool before_start = s->phase == PH_LOBBY || s->phase == PH_COUNTDOWN ||
                       (s->phase == PH_RACING && my_lane >= 0 && g_started_race != s->race_id);
   int want = my_lane >= 0 ? lanes_of(g_me.id) : g_old_want; // in a race: only its horses
-  if (g_me.racer && L->course == COURSE_OLD && L->trailer_horse && !L->running && before_start &&
+  if (g_auto_enter && g_me.racer && L->course == COURSE_OLD && L->trailer_horse && !L->running && before_start &&
       L->own_n < want && now >= s_place_ms) {
     s_place_ms = now + 4000;
     // The game leaves a horse where it is dropped (no slots): the first on the outline,
@@ -862,7 +866,10 @@ void mp_init(void) {
   if (horses && atoi(horses) >= 1 && atoi(horses) <= MY_MAX_HORSES) {
     g_old_want = atoi(horses);
     g_old_want_set = true;
+    g_auto_enter = true; // (tests) the mod puts them out
   }
+  const char *autoenter = getenv("HMP_AUTOENTER"); // 1: the mod enters my horses
+  if (autoenter && *autoenter) g_auto_enter = atoi(autoenter) != 0;
   const char *host = getenv("HMP_HOST");
   const char *join = getenv("HMP_JOIN");
   // HMP_HOST=PORT hosts on that port; HMP_HOST=relay (or 1) through the relay if set

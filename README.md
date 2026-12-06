@@ -214,8 +214,8 @@ one session to the next in `records.txt`), *Bettors* (bets won, money up or down
 hover one for all of it; every one is in `trades.txt`).
 
 **Options**: *Keep horses: fed / rested / young*, *Relay* (type a server; it is kept
-on Return or when you click away), *Race track: the mod enters it / I enter it
-myself*, and a test lane (racing one of the game's own horses). Hover a button for
+on Return or when you click away), *Enter horses: I do it myself / the mod does it*
+(off unless you turn it on), and a test lane (racing one of the game's own horses). Hover a button for
 what it does.
 
 When the panel is taller than the window, its tab scrolls (mouse wheel, or drag the
@@ -283,24 +283,23 @@ out at a track are not in the trailer: drive off (they climb back in) to trade t
 
 How racing works:
 
-- **Racers** at the race track: the mod enters your horse for you. When you choose
-  *Race* and arrive at the track (*Go to: Race track*) with no horse entered, it
-  goes to the Paddock, drags a horse from your trailer into the corral (the game's
-  $25 entry fee, as you would), and goes back to the Track; after a race it does so
-  again. If the game turns a horse away (hungry or tired) it tries the next one, and
-  says so when none will do (*Keep horses: rested* helps). It only acts in the
-  Paddock when it brought you there, and *Options: I enter it myself* turns it off.
-  You can still enter a horse by hand: catch one, drive to the Paddock, drag it into
-  the corral and go to the Track. The mod finds your horse's lane by itself (the
-  game marks it with a blue *Win* flag), counts you as a racer unless you chose
-  *Watch*, and shows you as *ready*.
+- **Racers** at the race track enter their horse as in the game: drive to the
+  Paddock, drag a horse from your trailer into the corral, and go to the Track. The
+  mod never moves a horse or your truck by itself. The mod finds your horse's lane
+  by itself (the game marks it with a blue *Win* flag), counts you as a racer unless
+  you chose *Watch*, and shows you as *ready*. With *Options: Enter horses: the mod
+  does it* (or `HMP_AUTOENTER=1`), a racer who arrives at the track with no horse
+  entered is taken to the Paddock. The mod drags a horse from the trailer into the
+  corral (the game's $25 entry fee, as you would) and goes back to the Track. If the
+  game turns a horse away (hungry or tired), it tries the next one and says so when
+  none will do; *Keep horses: rested* helps.
 - **Or race at the Old Abandoned Track** (the game's practice track): on the map,
   open the panel and press *Go to: Old track*. The mod moves your truck, with the
-  horses in its trailer, to the track and drives in. There the mod puts your horses
-  on the start line itself (no entry fee, no dragging), one below the other, and
-  again after every race. *Horses to race: 1 2 3 4* in the panel says how many
-  (or `HMP_HORSES=3` at launch, `mp horses 3`); horses you drag out yourself race
-  too. Each horse on the start line gets its own lane in the shared race. Racers at
+  horses in its trailer, to the track and drives in. There you drag your horses from
+  the trailer onto the start line, with no entry fee. With *Enter horses: the mod
+  does it*, the mod puts them out itself, one below the other, and again after every
+  race. *Horses: 1 2 3 4* in the panel says how many (or `HMP_HORSES=3` at launch,
+  `mp horses 3`). Each horse on the start line gets its own lane in the shared race. Racers at
   the two tracks race each other. *Go to: Race track* takes you to the main track
   the same way.
 - Without a horse of your own you can still race one of the game's horses: in the
@@ -342,8 +341,8 @@ How racing works:
   the panel goes back to it.
 - After the results the mod clicks your race on, so your game goes back to the
   betting booth (at the old track: *Restart*, and your horses go out again). Your
-  horse is then no longer entered; the mod enters one again for the next race (or
-  you do). If your horse wins in your own game, the game pays its own prize as usual.
+  horse is then no longer entered: enter one again for the next race (or the mod
+  does, if you asked it to). If your horse wins in your own game, the game pays its own prize as usual.
 
 **Horse care** (optional, for anyone, also without multiplayer): in the panel,
 *Keep horses: fed / rested / young*. While a switch is on, the mod keeps every horse

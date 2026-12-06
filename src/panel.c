@@ -1039,7 +1039,7 @@ static float panel_race(float x, float y, float w) {
     g_role_chosen = true;
   }
   y += 18;
-  if (g_me.racer && L->course == COURSE_OLD && L->on_track) { // how many the mod puts out
+  if (g_auto_enter && g_me.racer && L->course == COURSE_OLD && L->on_track) { // how many the mod puts out
     ui_text(x, y + 3, 8, C_DIM, "Horses");
     for (int i = 1; i <= MY_MAX_HORSES; i++) {
       char l[4];
@@ -1415,11 +1415,13 @@ static float panel_options(float x, float y, float w) {
     ui_text_fit(x, y, 8, rgb(150, 145, 135), w, "Tab hides the panel. Esc closes boxes.");
     return y + 10;
   }
-  ui_text(x, y + 2, 8, C_DIM, "Race track");
-  if (ui_button(x + 92, y, 150, 13, g_auto_enter ? "the mod enters it" : "I enter it myself", g_auto_enter, true))
+  ui_text(x, y + 2, 8, C_DIM, "Enter horses");
+  if (ui_button(x + 92, y, 150, 13, g_auto_enter ? "the mod does it" : "I do it myself", g_auto_enter, true))
     g_auto_enter = !g_auto_enter;
   if (ui_hover(x + 92, y, 150, 13))
-    ui_tooltip("At the race track, the mod can carry your horse to the Paddock for you (it pays the $25 entry).");
+    ui_tooltip(g_auto_enter ? "The mod takes your horse to the Paddock at the race track (paying the $25 entry) and "
+                              "puts your horses on the Old track's start line. Click: you do it yourself."
+                            : "You put your horses in the race yourself. Click: the mod does it for you, at both tracks.");
   y += 18;
   if (g_me.racer) { // no horse of my own: race the game's horse in a lane (tests)
     ui_text(x, y + 2, 8, C_DIM, "Test: lane");
