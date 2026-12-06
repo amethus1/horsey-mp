@@ -11,10 +11,11 @@ SAN := -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-po
 CFLAGS := -std=gnu11 -g -O1 -Wall -Wextra -Wno-unused-parameter -Isrc $(SAN)
 OUT := build/tests
 
-# map.c and mp.c are compiled by tests/test_map.c and tests/test_mp.c (to reach their
-# statics); hook.c (the interposing) and net.c (sockets) are stubbed.
+# map.c is compiled by tests/test_map.c, and mp.c and trade.c by tests/test_mp.c (to
+# reach their statics); hook.c (the interposing) and net.c (sockets) are stubbed.
 TEST_SRC := $(wildcard tests/*.c)
-MOD_SRC := src/race.c src/font.c src/cargo.c src/view.c src/scan.c
+MOD_SRC := src/race.c src/font.c src/cargo.c src/view.c src/scan.c \
+           src/proto.c src/session.c src/records.c src/panel.c
 
 .PHONY: test clean-tests
 

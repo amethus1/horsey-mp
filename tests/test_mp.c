@@ -1,8 +1,11 @@
-// src/mp.c: the session on the wire (state_pack / state_unpack and the clean-up of
-// what comes off the network), trades (offer_checked, trade_hash), the betting pool's
-// payout, and the packet receiver as a whole. These are static, so this file compiles
-// mp.c itself to reach them; nothing in mp.c changes for it.
+// The multiplayer files: the session on the wire (state_pack / state_unpack and the
+// clean-up of what comes off the network, src/proto.c), trades (offer_checked,
+// trade_hash, src/trade.c), the betting pool's payout (host_results in src/mp.c,
+// pool_split in src/records.c), and the packet receiver as a whole (src/session.c).
+// host_results and offer_checked are static, so this file compiles mp.c and trade.c
+// itself to reach them; nothing in them changes for it. The Makefile links the rest.
 #include "../src/mp.c"
+#include "../src/trade.c"
 
 #include "test.h"
 

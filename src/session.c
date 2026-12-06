@@ -1,0 +1,486 @@
+// The session: hosting, joining (directly or through the relay), the roster, clock
+// pings, receiving packets, and parcels (animals on their way to another game).
+#include "mp_internal.h"
+
+// ---------------------------------------------------------------- state
+
+int g_mode;
+State g_st; // host: the session; client: the latest from the host
+static int64_t g_st_ms; // when it arrived
+static uint32_t g_seq;
+NetAddr g_host_addr;
+char g_host_str[64];
+int64_t g_offset; // host clock - our clock
+static int64_t g_best_rtt = 1 << 30;
+int64_t g_last_info_ms, g_last_ping_ms, g_last_state_ms, g_joined_ms;
+
+Slot g_slot[MP_MAX]; // host only
+char g_relay_str[96]; // the relay to meet through, "" none
+
+// ---------------------------------------------------------------- packets
+
+void send_pk(const NetAddr *to, int type, const void *body, size_t len) {
+  static uint8_t buf[8192];
+  if (len + sizeof(Hdr) > sizeof buf) return;
+  Hdr h = {MAGIC, (uint8_t)type, PROTO_VERSION, 0, g_me.id, ++g_seq};
+  memcpy(buf, &h, sizeof h);
+  if (len) memcpy(buf + sizeof h, body, len);
+  net_send(to, buf, sizeof h + len);
+}
+
+Slot *slot_by_id(uint32_t id) {
+  for (int i = 0; i < MP_MAX; i++)
+    if (g_slot[i].used && g_slot[i].info.id == id) return &g_slot[i];
+  return NULL;
+}
+
+const Info *player(uint32_t id) {
+  for (int i = 0; i < g_st.n; i++)
+    if (g_st.p[i].id == id) return &g_st.p[i];
+  return NULL;
+}
+
+bool in_session(void) {
+  if (g_mode == MODE_HOST) return true;
+  return g_mode == MODE_CLIENT && g_st_ms && now_ms() - g_st_ms < 3000;
+}
+
+// ---------------------------------------------------------------- host
+
+static void host_add_or_update(const Info *in, const NetAddr *from, int64_t now) {
+  Slot *s = slot_by_id(in->id);
+  if (!s) {
+    for (int i = 0; i < MP_MAX && !s; i++)
+      if (!g_slot[i].used) s = &g_slot[i];
+    if (!s) return; // full
+    memset(s, 0, sizeof *s);
+    s->used = true;
+    char msg[96];
+    snprintf(msg, sizeof msg, "%.16s joined", in->name);
+    note(msg);
+    hmp_log("mp: player %08x is %.16s", in->id, in->name);
+  }
+  s->info = *in;
+  s->info.name[NAME_LEN - 1] = 0;
+  if (from) s->addr = *from;
+  s->local = from == NULL;
+  s->last_ms = now;
+}
+
+void host_update(int64_t now) {
+  host_add_or_update(&g_me, NULL, now);
+  for (int i = 0; i < MP_MAX; i++) {
+    if (g_slot[i].used && !g_slot[i].local && now - g_slot[i].last_ms > DROP_MS) {
+      char msg[96];
+      snprintf(msg, sizeof msg, "%.16s left", g_slot[i].info.name);
+      note(msg);
+      g_slot[i].used = false;
+    }
+  }
+  State *s = &g_st;
+  switch (s->phase) {
+  case PH_LOBBY:
+    if (g_start_request) host_start(now);
+    break;
+  case PH_COUNTDOWN:
+    if (now >= s->start_at) s->phase = PH_RACING;
+    break;
+  case PH_RACING:
+    host_racing(now);
+    break;
+  case PH_RESULTS:
+    if (now >= s->phase_end) {
+      s->phase = PH_LOBBY;
+      memset(s->lane_id, 0, sizeof s->lane_id);
+      memset(s->lane_horse, 0, sizeof s->lane_horse);
+    }
+    break;
+  }
+  g_start_request = g_end_request = false;
+  s->n = 0;
+  for (int i = 0; i < MP_MAX; i++) {
+    if (!g_slot[i].used) continue;
+    s->p[s->n] = g_slot[i].info;
+    s->payout[s->n] = 0;
+    for (int k = 0; k < g_npay; k++)
+      if (g_pay_id[k] == g_slot[i].info.id) s->payout[s->n] += g_pay_amt[k];
+    s->n++;
+  }
+  host_trades(now);
+  g_st_ms = now_ms();
+  if (now - g_last_state_ms >= 100) {
+    g_last_state_ms = now;
+    static uint8_t wire[sizeof(State) + 64];
+    int wl = state_pack(s, wire, (int)sizeof wire);
+    static bool s_said;
+    if (!s_said && s->n >= 2) {
+      s_said = true;
+      hmp_log("mp: state packet %d bytes for %d players (Info %zu, State %zu)", wl, s->n, sizeof(Info), sizeof(State));
+    }
+    for (int i = 0; i < MP_MAX && wl > 0; i++)
+      if (g_slot[i].used && !g_slot[i].local) send_pk(&g_slot[i].addr, PK_STATE, wire, (size_t)wl);
+  }
+}
+
+// ---------------------------------------------------------------- receiving
+
+// Host: pass a packet on, unchanged, to everyone but its sender.
+static void relay_all(const Hdr *h, const uint8_t *raw, int rawlen) {
+  for (int i = 0; i < MP_MAX; i++)
+    if (g_slot[i].used && !g_slot[i].local && g_slot[i].info.id != h->from)
+      net_send(&g_slot[i].addr, raw, (size_t)rawlen);
+}
+
+void receive(int64_t now) {
+  static uint8_t buf[16384];
+  for (int k = 0; k < 400; k++) {
+    NetAddr from;
+    int n = net_recv(buf, sizeof buf, &from);
+    if (n < 0) break;
+    if (n < (int)sizeof(Hdr)) continue;
+    Hdr h;
+    memcpy(&h, buf, sizeof h);
+    if (h.magic != MAGIC || h.version != PROTO_VERSION || h.from == g_me.id || !sender_ok(&h, &from)) continue;
+    const uint8_t *body = buf + sizeof h;
+    int len = n - (int)sizeof h;
+    switch (h.type) {
+    case PK_INFO:
+      if (g_mode == MODE_HOST && len == (int)sizeof(Info)) {
+        Info in;
+        memcpy(&in, body, sizeof in);
+        if (in.id != h.from) break; // only their own
+        info_clean(&in);
+        host_add_or_update(&in, &from, now);
+      }
+      break;
+    case PK_PING:
+      if (g_mode == MODE_HOST && len == (int)sizeof(Ping)) {
+        Ping p;
+        memcpy(&p, body, sizeof p);
+        p.t_host = now;
+        send_pk(&from, PK_PONG, &p, sizeof p);
+      }
+      break;
+    case PK_PONG:
+      if (g_mode == MODE_CLIENT && len == (int)sizeof(Ping)) {
+        Ping p;
+        memcpy(&p, body, sizeof p);
+        int64_t rtt = now - p.t_client;
+        g_best_rtt += 1; // let a slowly worsening network replace an old best
+        if (rtt >= 0 && rtt <= g_best_rtt) {
+          g_best_rtt = rtt;
+          g_offset = p.t_host - (p.t_client + rtt / 2);
+        }
+      }
+      break;
+    case PK_STATE:
+      if (g_mode == MODE_CLIENT && state_unpack(body, len, &g_st)) {
+        bool first = !g_st_ms;
+        state_clean(&g_st);
+        g_st_ms = now;
+        if (first) note("connected to the host");
+      }
+      break;
+    case PK_POSE:
+      on_pose(&h, body, len, buf, n);
+      break;
+    case PK_TRUCK: // where their truck is on the map, and how it looks
+      if (map_decode(h.from, body, len) && g_mode == MODE_HOST)
+        for (int i = 0; i < MP_MAX; i++) // pass it on, unchanged
+          if (g_slot[i].used && !g_slot[i].local && g_slot[i].info.id != h.from)
+            net_send(&g_slot[i].addr, buf, (size_t)n);
+      break;
+    case PK_CHAT:
+      on_chat(&h, body, len);
+      if (g_mode == MODE_HOST) relay_all(&h, buf, n);
+      break;
+    case PK_CARGO: // what is in their trailer (while they trade)
+      on_cargo(h.from, body, len);
+      if (g_mode == MODE_HOST) relay_all(&h, buf, n);
+      break;
+    case PK_ANIMAL: // an animal they gave me, or (host) someone else
+    case PK_GOT:    // ... and the answer
+    case PK_LOAN:   // a lender asking for their animal back
+      if (len >= 4) {
+        uint32_t to;
+        memcpy(&to, body, 4);
+        if (to == g_me.id) {
+          if (h.type == PK_ANIMAL) on_animal(&h, body, len);
+          else if (h.type == PK_GOT) on_got(&h, body, len);
+          else on_loan_call(&h, body, len);
+        } else if (g_mode == MODE_HOST) {
+          Slot *s = slot_by_id(to);
+          if (s && !s->local) net_send(&s->addr, buf, (size_t)n);
+        }
+      }
+      break;
+    case PK_BYE:
+      if (g_mode == MODE_HOST) {
+        Slot *s = slot_by_id(h.from);
+        if (s) s->last_ms = 0;
+      }
+      break;
+    }
+  }
+}
+
+// Everyone else (through the host), or one player.
+void send_all(int type, const void *body, size_t len) {
+  if (g_mode == MODE_CLIENT) {
+    send_pk(&g_host_addr, type, body, len);
+  } else {
+    for (int i = 0; i < MP_MAX; i++)
+      if (g_slot[i].used && !g_slot[i].local) send_pk(&g_slot[i].addr, type, body, len);
+  }
+}
+
+void send_to(uint32_t id, int type, const void *body, size_t len) {
+  if (g_mode == MODE_CLIENT) {
+    send_pk(&g_host_addr, type, body, len);
+  } else {
+    Slot *s = slot_by_id(id);
+    if (s && !s->local) send_pk(&s->addr, type, body, len);
+  }
+}
+
+// ---------------------------------------------------------------- parcels
+
+// Animals on their way (packets in proto.h: AnimalHdr), and loans going back.
+Parcel g_out[OUT_MAX]; // animals I gave, until the other game has them
+Expect g_expect[8]; // trades whose animals I may receive
+int g_expect_n;
+static uint32_t g_got[32]; // trade * 8 + idx of animals I received
+static int g_got_n;
+bool g_deaf; // test (mp deaf 1): ignore animals sent to me
+
+void parcel_send(Parcel *p) {
+  static uint8_t buf[sizeof(AnimalHdr) + PARCEL_CAP];
+  AnimalHdr h = {p->to, p->trade, p->idx, 0, (uint16_t)p->len};
+  memcpy(buf, &h, sizeof h);
+  memcpy(buf + sizeof h, p->data, (size_t)p->len);
+  send_to(p->to, PK_ANIMAL, buf, sizeof h + (size_t)p->len);
+  p->last_ms = now_ms();
+}
+
+// An animal that could not be delivered goes back into my trailer.
+static void parcel_back(Parcel *p, const char *why) {
+  const Info *o = player(p->to);
+  char nm[16];
+  if (cargo_unpack(p->data, p->len, nm))
+    trade_say("%s %s, so %s is back in your trailer", o ? o->name : "They", why, p->name);
+  else
+    trade_say("%s %s, and %s could not be put back!", o ? o->name : "They", why, p->name);
+  p->used = false;
+}
+
+void parcels_tick(void) {
+  int64_t now = now_ms();
+  for (int i = 0; i < OUT_MAX; i++) {
+    Parcel *p = &g_out[i];
+    if (!p->used) continue;
+    if (now - p->first_ms > 60000) {
+      parcel_back(p, "did not get the animal in a minute");
+      for (int k = 0; k < LOAN_MAX && (p->idx & RETURN_BIT); k++)
+        if (g_loan[k].used && !g_loan[k].mine && g_loan[k].trade == p->trade) g_loan[k].sending = false;
+    }
+    else if (now - p->last_ms > 700) parcel_send(p);
+  }
+}
+
+void on_animal(const Hdr *h, const uint8_t *body, int len) {
+  AnimalHdr a;
+  if (len < (int)sizeof a) return;
+  memcpy(&a, body, sizeof a);
+  if ((int)sizeof a + a.len != len || a.to != g_me.id || g_deaf || (a.idx & ~RETURN_BIT) >= OFFER_ANIMALS) return;
+  bool expected = false;
+  const Info *sender = player(h->from);
+  Loan *back = NULL; // a loan of mine coming back
+  if (a.idx & RETURN_BIT) {
+    back = sender ? loan_find(true, sender->name, a.trade, a.idx & 7) : NULL;
+    expected = back != NULL;
+  }
+  for (int k = 0; k < 8 && !(a.idx & RETURN_BIT); k++)
+    if (g_expect[k].trade == a.trade && g_expect[k].from == h->from) expected = true;
+  if (!expected) { // not from a trade I made with them (or not yet seen done)
+    if (a.idx & RETURN_BIT) { // a loan that is over: I have it back (1), or I took my copy back (2)
+      bool had = false;
+      for (int k = 0; k < 32; k++) had |= g_got[k] == ((a.trade * 8u + (a.idx & 7)) ^ 0x80000000u);
+      AnimalHdr got = {h->from, a.trade, a.idx, had ? 1 : 2, 0};
+      send_to(h->from, PK_GOT, &got, sizeof got);
+    }
+    return;
+  }
+  uint32_t tag = (a.trade * 8u + (a.idx & 7)) ^ (a.idx & RETURN_BIT ? 0x80000000u : 0);
+  bool have = false;
+  for (int k = 0; k < 32; k++)
+    if (g_got[k] == tag) have = true;
+  uint8_t ok = 1;
+  if (!have) {
+    char nm[16];
+    const Info *o = player(h->from);
+    ok = cargo_unpack(body + sizeof a, a.len, nm);
+    if (ok) {
+      g_got[g_got_n++ % 32] = tag;
+      if (back) {
+        back->used = false;
+        loans_save();
+        trade_say("%s is back from %s", nm, o ? o->name : "them");
+      } else {
+        trade_say("%s from %s is in your trailer now", nm, o ? o->name : "them");
+      }
+      g_my_ncargo = cargo_list(g_my_cargo, CARGO_MAX);
+    } else {
+      trade_say("An animal from %s could not be made in your game; it goes back to them", o ? o->name : "them");
+    }
+  }
+  AnimalHdr got = {h->from, a.trade, a.idx, ok, 0};
+  send_to(h->from, PK_GOT, &got, sizeof got);
+}
+
+void on_got(const Hdr *h, const uint8_t *body, int len) {
+  AnimalHdr a;
+  if (len != (int)sizeof a) return;
+  memcpy(&a, body, sizeof a);
+  if (a.to != g_me.id) return;
+  for (int i = 0; i < OUT_MAX; i++) {
+    Parcel *p = &g_out[i];
+    if (!p->used || p->to != h->from || p->trade != a.trade || p->idx != a.idx) continue;
+    if (a.ok) {
+      hmp_log("mp: %s arrived", p->name);
+      p->used = false;
+      if (p->idx & RETURN_BIT) {
+        const Info *o = player(h->from);
+        Loan *l = o ? loan_find(false, o->name, p->trade, p->idx & 7) : NULL;
+        if (l) {
+          l->used = false;
+          loans_save();
+        }
+        if (a.ok == 2) trade_say("%s had taken %s back already: the loan is over", o ? o->name : "They", p->name);
+        else trade_say("%s is back with %s", p->name, o ? o->name : "them");
+      }
+    } else {
+      parcel_back(p, "could not take the animal");
+      if (p->idx & RETURN_BIT)
+        for (int k = 0; k < LOAN_MAX; k++)
+          if (g_loan[k].used && !g_loan[k].mine && g_loan[k].trade == p->trade) g_loan[k].sending = false;
+    }
+  }
+}
+
+// ---------------------------------------------------------------- setup
+
+void set_name(const char *name) {
+  memset(g_me.name, 0, sizeof g_me.name);
+  snprintf(g_me.name, sizeof g_me.name, "%s", name);
+}
+
+// HMP_BIND=127.0.0.1 keeps a test session on this Mac (and away from the firewall).
+static const char *bind_addr(void) {
+  const char *b = getenv("HMP_BIND");
+  return b && *b ? b : "0.0.0.0";
+}
+
+// Settings kept between games: mp.cfg in the copy's folder, "key=value" lines.
+//   name=Rider              my name in sessions
+//   relay=host:port         the relay to meet through (else HMP_RELAY, else none)
+static void cfg_path(char *out, size_t n) { snprintf(out, n, "%s/mp.cfg", hmp_home()); }
+
+void cfg_load(char *name, size_t nn) {
+  char path[1024], line[160];
+  cfg_path(path, sizeof path);
+  FILE *f = fopen(path, "r");
+  if (!f) return;
+  while (fgets(line, sizeof line, f)) {
+    line[strcspn(line, "\r\n")] = 0;
+    if (!strncmp(line, "name=", 5) && line[5]) snprintf(name, nn, "%s", line + 5);
+    else if (!strncmp(line, "relay=", 6)) snprintf(g_relay_str, sizeof g_relay_str, "%s", line + 6);
+  }
+  fclose(f);
+}
+
+void cfg_save(void) {
+  char path[1024];
+  cfg_path(path, sizeof path);
+  FILE *f = fopen(path, "w");
+  if (!f) return;
+  fprintf(f, "name=%s\n", g_me.name);
+  if (g_relay_str[0]) fprintf(f, "relay=%s\n", g_relay_str);
+  fclose(f);
+}
+
+static void session_reset(void) {
+  memset(&g_st, 0, sizeof g_st);
+  memset(g_slot, 0, sizeof g_slot);
+  g_st_ms = 0;
+  g_offset = 0;
+  g_best_rtt = 1 << 30;
+}
+
+// Host: through the relay when there is one (friends join with its code), else on
+// this Mac's UDP port (friends on the same network join with its address).
+bool start_host(int port) {
+  bool relay = g_relay_str[0] && port <= 0;
+  if (relay ? !net_open(bind_addr(), 0) || !net_relay_open(g_relay_str, NULL) : !net_open(bind_addr(), port > 0 ? port : DEFAULT_PORT)) {
+    note(relay ? "cannot reach the relay" : "cannot open the network port");
+    return false;
+  }
+  g_mode = MODE_HOST;
+  session_reset();
+  char msg[96];
+  if (relay) snprintf(msg, sizeof msg, "hosting: getting a room code...");
+  else snprintf(msg, sizeof msg, "hosting on UDP port %d", net_port());
+  note(msg);
+  return true;
+}
+
+// A four-letter room code (through the relay) or HOST:PORT.
+static bool is_code(const char *s) {
+  if (strlen(s) != 4) return false;
+  for (int i = 0; i < 4; i++)
+    if (!((s[i] >= 'a' && s[i] <= 'z') || (s[i] >= 'A' && s[i] <= 'Z'))) return false;
+  return true;
+}
+
+bool start_join(const char *addr) {
+  bool code = is_code(addr);
+  if (code && !g_relay_str[0]) {
+    note("a room code needs a relay: set relay= in mp.cfg (README)");
+    return false;
+  }
+  if (code) {
+    if (!net_open(bind_addr(), 0) || !net_relay_open(g_relay_str, addr)) {
+      net_close();
+      note("cannot reach the relay");
+      return false;
+    }
+    memset(&g_host_addr, 0, sizeof g_host_addr); // the host is tag 0 in the room
+    snprintf(g_host_str, sizeof g_host_str, "room %.4s", net_relay_code());
+  } else {
+    if (!net_resolve(addr, &g_host_addr)) {
+      note("cannot find that address");
+      return false;
+    }
+    if (!net_open(bind_addr(), 0)) return false;
+    snprintf(g_host_str, sizeof g_host_str, "%s", addr);
+  }
+  g_mode = MODE_CLIENT;
+  session_reset();
+  g_joined_ms = now_ms();
+  char msg[96];
+  snprintf(msg, sizeof msg, "joining %s", g_host_str);
+  note(msg);
+  return true;
+}
+
+// Back to playing alone.
+void leave_session(const char *why) {
+  if (g_mode == MODE_CLIENT) send_pk(&g_host_addr, PK_BYE, NULL, 0);
+  net_close();
+  g_mode = MODE_OFF;
+  session_reset();
+  g_me.trade_with = 0;
+  g_me.trade_ok = 0;
+  g_view_on = false;
+  race_set_hidden(false);
+  if (why) note(why);
+}

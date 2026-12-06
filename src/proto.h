@@ -1,0 +1,138 @@
+// The wire protocol (src/proto.c): the packet types and the structs that travel, all
+// packed. Players need the same PROTO_VERSION to see each other: change it with any
+// change to these structs or to what a packet means.
+#pragma once
+#include "cargo.h" // ITEMS
+#include "net.h"   // NetAddr
+#include "race.h"  // MY_MAX_HORSES, RACE_LANES, Rgba
+
+#include <stdbool.h>
+#include <stdint.h>
+#define MP_MAX 8
+#define NAME_LEN 16
+#define MAGIC 0x31524d48u // "HMR1"
+#define DEFAULT_PORT 47800
+
+enum { PH_LOBBY = 0, PH_COUNTDOWN, PH_RACING, PH_RESULTS };
+enum { PK_INFO = 1, PK_STATE, PK_PING, PK_PONG, PK_POSE, PK_BYE, PK_TRUCK, PK_CARGO, PK_ANIMAL, PK_GOT, PK_CHAT, PK_LOAN };
+#define PROTO_VERSION 10 // players need the same mod version to see each other
+#define CHAT_LEN 96 // PK_CHAT: one line of text, ended by a 0
+
+typedef struct __attribute__((packed)) {
+  uint32_t magic;
+  uint8_t type, version;
+  uint16_t pad;
+  uint32_t from; // sender's player id
+  uint32_t seq;
+} Hdr;
+
+// What one side of a trade gives: money, the truck's tools, and animals out of the
+// trailer (by their key in the giver's game, cargo.h).
+#define OFFER_ANIMALS 4
+typedef struct __attribute__((packed)) {
+  int32_t cash;
+  int16_t item[ITEMS];
+  uint8_t lend; // bit k: animal[k] is lent, not given (it comes back, see the loans)
+  uint8_t pad;
+  uint32_t animal[OFFER_ANIMALS]; // 0 = none
+} Offer;
+
+typedef struct __attribute__((packed)) {
+  uint32_t id;
+  char name[NAME_LEN];
+  uint8_t racer;    // wants to race their horses
+  uint8_t ready;    // racer on the race screen with no race running
+  uint8_t nh;       // how many horses they race (0 .. MY_MAX_HORSES)
+  uint8_t on_track; // on the race screen
+  uint8_t lane[MY_MAX_HORSES]; // each horse's lane in their own game
+  uint32_t bet_on;  // player id of the racer they back, 0 = none
+  uint8_t bet_horse; // ... and which of their horses (0 = the first)
+  uint8_t pad[3];
+  int32_t bet;      // stake
+  uint32_t bet_race; // race the stake was taken for (0 = not yet)
+  uint32_t fin_race; // race fin_frames belongs to
+  int32_t fin_frames[MY_MAX_HORSES]; // frames from the start to the finish, -1 not yet
+  float progress[MY_MAX_HORSES];     // 0 start line, 1 finish post
+  int32_t money;    // their game money (shown in the panel)
+  // their horses, for the line-up and the inspect card
+  char hname[MY_MAX_HORSES][16]; // as the game labels them ("" unknown)
+  uint8_t hage[MY_MAX_HORSES], hmax[MY_MAX_HORSES]; // age in days and the age too old
+                                                    // to race (255 unknown)
+  Rgba hcol[MY_MAX_HORSES];      // saddle cloth colour
+  uint8_t where;   // WHERE_*
+  uint8_t placing; // old track: the mod is still putting their horses out
+  uint8_t trade_req; // counts my trade requests, so the host can tell a new one
+  uint8_t pad2;
+  // trading (see the trade section)
+  uint32_t trade_with; // the player I want to trade with, 0 = none
+  uint32_t trade_no;   // a player whose request I turned down
+  Offer offer;         // what I give
+  uint32_t trade_ok;   // the trade's hash when I pressed Accept, 0 = not accepted
+  int16_t items[ITEMS]; // how many of each tool I have (-1 unknown)
+  uint8_t pad3[2];
+} Info;
+
+enum { TR_FREE = 0, TR_ASKED, TR_OPEN, TR_DONE, TR_OFF };
+// A trade between two players, run by the host: a asks b; once b agrees both make
+// offers, and when both accepted the same offers the host marks it done and each
+// side's game applies it: money and tools out and in, and the animals given are
+// packed, taken out of the giver's trailer and sent to the other (PK_ANIMAL) until
+// their game says it has them (PK_GOT).
+typedef struct __attribute__((packed)) {
+  uint32_t id;
+  uint32_t a, b;
+  uint8_t status; // TR_*
+  uint8_t req;    // a's trade_req that started it
+  uint8_t req_b;  // b's trade_req then: b pointing at a with it is b's answer
+  uint8_t pad;
+  Offer oa, ob;   // what a gives, what b gives (checked against what they have)
+  int64_t until;  // host ms: a done or called-off trade is shown until then
+} Trade;
+#define TRADES 4
+
+enum { WHERE_ELSEWHERE = 0, WHERE_MAP, WHERE_TRACK, WHERE_OLD };
+
+typedef struct __attribute__((packed)) {
+  uint32_t race_id;
+  uint8_t phase, n;
+  uint8_t pool_to_owner; // results: nobody backed the winner, so its owner took the pool
+  uint8_t pad;
+  int64_t start_at;  // host clock ms when the race starts
+  int64_t phase_end; // host clock ms when the results close
+  uint32_t lane_id[RACE_LANES]; // the racer in each lane of the shared race
+  uint8_t lane_horse[RACE_LANES]; // ... and which of their horses
+  int32_t lane_frames[RACE_LANES]; // their finish time, -1 none (yet)
+  int8_t lane_place[RACE_LANES];   // final places, 0 until the results
+  int32_t pool;
+  Info p[MP_MAX];
+  int32_t payout[MP_MAX]; // what p[i] gets back from the pool (results only)
+  Trade trade[TRADES];
+} State;
+
+typedef struct __attribute__((packed)) {
+  int64_t t_client, t_host;
+} Ping;
+
+typedef struct __attribute__((packed)) {
+  uint32_t race_id;
+  uint32_t frame; // frames since the sender's race started (0 before), for information
+  uint8_t horse;  // which of the sender's horses
+  uint8_t pad[3];
+} PoseHdr;
+
+// PK_ANIMAL (the packed animal follows) and PK_GOT, see src/session.c.
+typedef struct __attribute__((packed)) {
+  uint32_t to, trade;
+  uint8_t idx; // which of the trade's animals
+  uint8_t ok;  // PK_GOT: 1 it is in their trailer, 0 their game could not make it
+  uint16_t len; // PK_ANIMAL: the packed animal follows
+} AnimalHdr;
+
+// The session on the wire: only the players there are and the trades under way.
+int state_pack(const State *s, uint8_t *out, int cap);
+bool state_unpack(const uint8_t *in, int len, State *s);
+// What came off the network, made safe for the rest of the mod.
+void info_clean(Info *p);
+void state_clean(State *s);
+// Who may send this (uses the session's roster, src/session.c).
+bool sender_ok(const Hdr *h, const NetAddr *from);

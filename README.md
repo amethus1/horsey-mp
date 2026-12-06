@@ -328,7 +328,12 @@ in their own lane. Each horse is told apart by the game's own object for it.
 | Files | What they do |
 |---|---|
 | `src/race.c` | reads the race screen: lanes, horses, finishes, buttons |
-| `src/mp.c` | session, synced start, results, betting pool, the panel |
+| `src/mp.c` | the race: this player's horses, synced start, results, travel, the Paddock entry; the frame and the `mp` commands |
+| `src/proto.c` | the packets (`src/proto.h`, with `PROTO_VERSION`): packing the session, checking what comes off the network |
+| `src/session.c` | hosting, joining, the relay, the roster, clock pings, receiving, animals on their way (parcels) |
+| `src/trade.c` | trades: offers, the handshake, the trade box, loans (`loans.dat`), the trade history (`trades.txt`) |
+| `src/records.c` | the record book (`records.txt`), stakes and odds, how the pool is split |
+| `src/panel.c` | the panel, the race and line-up view, chat, the Records box, which box a click goes to |
 | `src/view.c` | draws the shared race and the panel |
 | `src/font.c` | the game's UI font: draws the mod's text and reads the game's name labels |
 | `src/map.c` | the other players' trucks on the map |
@@ -479,7 +484,7 @@ them, so a later milestone will find them by matching code patterns instead.
 2. **Presence** (working): the other players' trucks on your map, with what each is
    doing (`src/map.c`, from the earlier start in `parked/truck_presence.c`).
 3. **Trading** (working): cash, tools and anything riding in the trailer, both
-   players accepting (`src/cargo.c`, the trade section of `src/mp.c`); loans.
+   players accepting (`src/cargo.c`, `src/trade.c`); loans.
 3½. **Playing together** (working): room codes through the relay, joining from the
    panel, chat, the record book and odds, the Paddock entry, the double-click launcher.
 4. Optional: ranch visits.
