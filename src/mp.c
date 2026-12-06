@@ -177,13 +177,14 @@ static void skip_tips(void) {
 void opt_load(const char *key, const char *v) {
   if (!strcmp(key, "autostart")) g_auto_start = atoi(v) != 0;
   else if (!strcmp(key, "skiptips")) g_skip_tips = atoi(v) != 0;
+  else if (!strcmp(key, "horsecards")) g_horse_cards = atoi(v) != 0;
   else if (!strcmp(key, "chimes")) g_chimes = atoi(v) != 0;
   else if (!strcmp(key, "mute")) sound_set_muted(atoi(v) != 0);
 }
 
 void opt_save(char *out, size_t n) {
-  snprintf(out, n, "autostart=%d\nchimes=%d\nmute=%d\nskiptips=%d\n", g_auto_start ? 1 : 0, g_chimes ? 1 : 0,
-           sound_muted() ? 1 : 0, g_skip_tips ? 1 : 0);
+  snprintf(out, n, "autostart=%d\nchimes=%d\nmute=%d\nskiptips=%d\nhorsecards=%d\n", g_auto_start ? 1 : 0,
+           g_chimes ? 1 : 0, sound_muted() ? 1 : 0, g_skip_tips ? 1 : 0, g_horse_cards ? 1 : 0);
 }
 
 // Chimes for the start of a race: when the countdown begins, and at the start.
@@ -853,6 +854,7 @@ void mp_frame(SDL_Renderer *r, int out_w, int out_h, int win_w, int win_h) {
   }
   cfg_tick();
   skip_tips();
+  nearby_tick(g_mode == MODE_OFF && g_off_panel && g_tab == TAB_RACE);
   if (g_mode == MODE_OFF) {
     parcels_tick(); // animals from before the game closed, and ones that timed out
     draw_offline(r);
@@ -1182,6 +1184,19 @@ bool mp_command(const char *cmd, const char *rest) {
     if (t && t->status == TR_OPEN) g_me.trade_ok = trade_hash(t);
   } else if (!strcmp(sub, "skiptips")) { // mp skiptips 0|1
     g_skip_tips = atoi(arg) != 0;
+  } else if (!strcmp(sub, "nearby")) { // mp nearby: log the games nearby | mp nearby N: join game N (1..)
+    if (atoi(arg) > 0) join_nearby(atoi(arg) - 1);
+    for (int i = 0; i < g_nnearby; i++)
+      hmp_log("mp: nearby %d: %s's game, %d players, v%d%s%.4s", i + 1, g_nearby[i].b.name, g_nearby[i].b.players,
+              g_nearby[i].b.version, g_nearby[i].b.flags & BEACON_RELAY ? ", room " : "", g_nearby[i].b.room);
+  } else if (!strcmp(sub, "hover")) { // mp hover X Y: the mod's mouse at X,Y (window), as if moved there
+    float k = g_win_w > 0 ? (float)g_out_w / (float)g_win_w : 1;
+    g_mouse_x = (float)atof(arg) * k;
+    g_mouse_y = (float)a2 * k;
+  } else if (!strcmp(sub, "parent")) { // mp parent: as B over the hovered horse
+    hmp_log("mp: parent %s", parent_key() ? "set or cleared" : "(no horse under the mouse)");
+  } else if (!strcmp(sub, "cards")) { // mp cards 0|1: horse cards on hover
+    g_horse_cards = atoi(arg) != 0;
   } else if (!strcmp(sub, "roster")) { // mp roster: log every animal, trailer and places
     static RosterAnimal r[256];
     int n = cargo_roster(r, 256);

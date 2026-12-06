@@ -874,13 +874,14 @@ static void fuzz_receive(void) {
 
 // The Options saved in mp.cfg come back as they were.
 static void test_options_round_trip(void) {
-  bool keep[4] = {g_auto_start, g_chimes, g_skip_tips, sound_muted()};
+  bool keep[5] = {g_auto_start, g_chimes, g_skip_tips, sound_muted(), g_horse_cards};
   for (int pass = 0; pass < 2; pass++) {
-    g_auto_start = pass == 0, g_chimes = pass != 0, g_skip_tips = pass == 0;
+    g_auto_start = pass == 0, g_chimes = pass != 0, g_skip_tips = pass == 0, g_horse_cards = pass != 0;
     sound_set_muted(pass != 0);
     char buf[256];
     opt_save(buf, sizeof buf);
     g_auto_start = g_chimes = g_skip_tips = pass != 0;
+    g_horse_cards = pass == 0;
     sound_set_muted(pass == 0);
     for (char *line = strtok(buf, "\n"); line; line = strtok(NULL, "\n")) {
       char *eq = strchr(line, '=');
@@ -890,15 +891,119 @@ static void test_options_round_trip(void) {
       opt_load(line, eq + 1);
     }
     CHECK(g_auto_start == (pass == 0) && g_chimes == (pass != 0) && g_skip_tips == (pass == 0));
+    CHECK(g_horse_cards == (pass != 0));
     CHECK(sound_muted() == (pass != 0));
   }
   opt_load("nonsense", "1"); // unknown keys are left alone
-  g_auto_start = keep[0], g_chimes = keep[1], g_skip_tips = keep[2];
+  g_auto_start = keep[0], g_chimes = keep[1], g_skip_tips = keep[2], g_horse_cards = keep[4];
   sound_set_muted(keep[3]);
+}
+
+// Games nearby: the host's note, the list of them, joining one.
+static void test_nearby(void) {
+  uint32_t keep_id = g_me.id;
+  char keep_name[NAME_LEN];
+  memcpy(keep_name, g_me.name, sizeof keep_name);
+  g_me.id = 77;
+  snprintf(g_me.name, sizeof g_me.name, "Alma");
+  // the host says so, once a second (not through a relay here: no room, no relay)
+  memset(g_slot, 0, sizeof g_slot);
+  g_slot[0].used = true;
+  g_slot[0].info.id = 5;
+  g_mode = MODE_HOST;
+  t_beacon_len = 0;
+  t_ticks_ns += 2000000000ull;
+  session_tick();
+  Beacon b;
+  CHECK(beacon_read(t_beacon, t_beacon_len, &b));
+  CHECK_EQ_INT(b.players, 2);
+  CHECK_EQ_INT(b.id, 77);
+  CHECK(!strcmp(b.name, "Alma") && !(b.flags & BEACON_RELAY) && b.version == PROTO_VERSION);
+  t_beacon_len = 0;
+  t_ticks_ns += 500000000ull;
+  session_tick();
+  CHECK_EQ_INT(t_beacon_len, 0); // not twice in a second
+  memset(g_slot, 0, sizeof g_slot);
+
+  // others hear it, and list it once
+  g_mode = MODE_OFF;
+  g_me.id = 9;
+  nearby_tick(true);
+  CHECK(t_find_open);
+  t_find_push(&b, (int)sizeof b, 0x0501a8c0, 0x3fbb); // 192.168.1.5:47935
+  t_find_push(&b, (int)sizeof b, 0x0501a8c0, 0x3fbb);
+  Beacon bad = b;
+  bad.magic ^= 1;
+  t_find_push(&bad, (int)sizeof bad, 1, 1);
+  bad = b;
+  bad.id = 9; // my own
+  t_find_push(&bad, (int)sizeof bad, 1, 1);
+  t_find_push(&b, (int)sizeof b - 1, 1, 1);
+  nearby_tick(true);
+  CHECK_EQ_INT(g_nnearby, 1);
+  CHECK(g_nearby[0].from.ip == 0x0501a8c0 && !strcmp(g_nearby[0].b.name, "Alma"));
+
+  // what a note cannot be
+  bad = b;
+  memset(bad.name, 'x', sizeof bad.name); // no end
+  CHECK(beacon_read(&bad, (int)sizeof bad, &b) && !strcmp(b.name, "xxxxxxxxxxxxxxx")); // ended for it
+  bad.name[3] = 7;
+  CHECK(!beacon_read(&bad, (int)sizeof bad, &b));
+  bad = g_nearby[0].b;
+  bad.flags = BEACON_RELAY; // a relay game needs its room and relay
+  memcpy(bad.room, "AB1D", 4);
+  snprintf(bad.relay, sizeof bad.relay, "relay.example:47900");
+  CHECK(!beacon_read(&bad, (int)sizeof bad, &b));
+  memcpy(bad.room, "ABCD", 4);
+  CHECK(beacon_read(&bad, (int)sizeof bad, &b));
+  bad.relay[0] = 0;
+  CHECK(!beacon_read(&bad, (int)sizeof bad, &b));
+  bad = g_nearby[0].b;
+  bad.phase = 9;
+  CHECK(!beacon_read(&bad, (int)sizeof bad, &b));
+  for (int it = 0; it < 2000; it++) { // any bytes: read or refused, strings always ended
+    uint8_t junk[sizeof(Beacon)];
+    t_fill(junk, sizeof junk);
+    if (it % 2) memcpy(junk, &(uint32_t){BEACON_MAGIC}, 4);
+    if (beacon_read(junk, (int)sizeof junk, &b)) CHECK(strlen(b.name) < sizeof b.name && strlen(b.relay) < sizeof b.relay);
+  }
+
+  // another version cannot be joined
+  g_nearby[0].b.version = PROTO_VERSION + 1;
+  CHECK(!join_nearby(0));
+  CHECK(g_mode == MODE_OFF);
+  g_nearby[0].b.version = PROTO_VERSION;
+  CHECK(!join_nearby(1)); // no such game
+  // joined at the address it came from
+  CHECK(join_nearby(0));
+  CHECK(g_mode == MODE_CLIENT);
+  CHECK(!strcmp(g_last_join, "test:83994816")); // (the stand-in net_addr_str: test:IP)
+  nearby_tick(true); // in a session: no listening, no list
+  CHECK(!t_find_open && !g_nnearby);
+  leave_session(NULL);
+
+  // forgotten when not heard for a while
+  nearby_tick(true);
+  t_find_push(&g_nearby[0].b, 0, 0, 0); // (nothing: the list is empty after leaving)
+  b = bad;
+  b.phase = PH_LOBBY;
+  t_find_push(&b, (int)sizeof b, 2, 2);
+  nearby_tick(true);
+  CHECK_EQ_INT(g_nnearby, 1);
+  t_ticks_ns += 4000000000ull;
+  nearby_tick(true);
+  CHECK_EQ_INT(g_nnearby, 0);
+  t_find_push(&b, (int)sizeof b, 2, 2);
+  nearby_tick(false); // the list is not on screen: no listening
+  CHECK(!t_find_open && !g_nnearby);
+  g_me.id = keep_id;
+  memcpy(g_me.name, keep_name, sizeof keep_name);
+  g_last_join[0] = 0;
 }
 
 void test_mp(void) {
   test_options_round_trip();
+  test_nearby();
   test_state_round_trip();
   test_state_short_buffers();
   test_state_bad_counts();

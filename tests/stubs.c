@@ -126,7 +126,7 @@ int net_lookup_poll(NetAddr *out) {
   out->port = t_net_from_port;
   return NET_LOOKUP_OK;
 }
-void net_addr_str(const NetAddr *a, char *out, size_t n) { snprintf(out, n, "test"); }
+void net_addr_str(const NetAddr *a, char *out, size_t n) { snprintf(out, n, "test:%u", (unsigned)a->ip); }
 void net_send(const NetAddr *to, const void *data, size_t len) { t_net_sent++; }
 int net_recv(void *buf, size_t cap, NetAddr *from) {
   if (!g_qn) return -1;
@@ -147,3 +147,37 @@ void net_lan_ip(char *out, size_t n) {
   if (n) out[0] = 0;
 }
 void net_close(void) {}
+uint8_t t_beacon[256];
+int t_beacon_len, t_find_open;
+void net_beacon(const char *bind_host, const void *data, size_t len) {
+  t_beacon_len = len < sizeof t_beacon ? (int)len : (int)sizeof t_beacon;
+  memcpy(t_beacon, data, (size_t)t_beacon_len);
+}
+static struct {
+  int len;
+  uint8_t data[256];
+  NetAddr from;
+} g_fq[8];
+static int g_fqn;
+void t_find_push(const void *data, int len, uint32_t ip, uint16_t port) {
+  if (g_fqn >= 8 || len < 0 || len > (int)sizeof g_fq[0].data) return;
+  memcpy(g_fq[g_fqn].data, data, (size_t)len);
+  g_fq[g_fqn].len = len;
+  g_fq[g_fqn].from.ip = ip;
+  g_fq[g_fqn].from.port = port;
+  g_fqn++;
+}
+bool net_find_listen(const char *bind_host) {
+  t_find_open = 1;
+  return true;
+}
+int net_find_recv(void *buf, size_t cap, NetAddr *from) {
+  if (!g_fqn) return -1;
+  int n = g_fq[0].len < (int)cap ? g_fq[0].len : (int)cap;
+  memcpy(buf, g_fq[0].data, (size_t)n);
+  *from = g_fq[0].from;
+  memmove(&g_fq[0], &g_fq[1], sizeof g_fq[0] * (size_t)(g_fqn - 1));
+  g_fqn--;
+  return n;
+}
+void net_find_close(void) { t_find_open = 0; }

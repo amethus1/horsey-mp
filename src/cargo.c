@@ -66,6 +66,7 @@ uintptr_t hmp_game_base(void); // hook.c
 #define AN_RECORD 0x1f8
 #define AN_AGE 0x1fc
 #define AN_MAX_AGE 0x200
+#define AN_FLAGS 0x204 // bytes: +1 hungry, +2 tired
 #define AN_GENES 0x2b8 // two copies of 240 genes, the second at +0xf0 (the load at +7c860
                        // unpacks them there: +7a980)
 #else
@@ -96,6 +97,7 @@ uintptr_t hmp_game_base(void); // hook.c
 #define AN_RECORD 0x1e8
 #define AN_AGE 0x1ec
 #define AN_MAX_AGE 0x1f0
+#define AN_FLAGS 0x1f4 // bytes: +1 hungry, +2 tired
 #define AN_GENES 0x2a0 // two copies of 240 genes, the second at +0xf0 (the load at +16394
                        // unpacks them there: +160bc)
 #endif
@@ -322,6 +324,17 @@ static void fill_animal(uint64_t a, CargoAnimal *c) {
   if (!c->name[0]) snprintf(c->name, sizeof c->name, "%s", c->kind[0] ? c->kind : "animal");
   uint8_t ga[GENES_N], gb[GENES_N];
   if (genes_ready() && cargo_genes(a, ga, gb)) genes_card(ga, gb, c->genes);
+}
+
+bool cargo_animal(uint64_t animal, CargoAnimal *out, bool *hungry, bool *tired) {
+  if (!calls_ok() || !animal) return false;
+  char kind[6] = {0};
+  if (!scan_read(animal + AN_KIND, kind, sizeof kind) || kind[0] < 'A' || kind[0] > 'Z') return false;
+  fill_animal(animal, out);
+  uint8_t f[4] = {0};
+  scan_read(animal + AN_FLAGS, f, sizeof f);
+  *hungry = f[1] != 0, *tired = f[2] != 0;
+  return out->kind[0] != 0;
 }
 
 int cargo_list(CargoAnimal *out, int max) {

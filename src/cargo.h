@@ -26,6 +26,10 @@ bool cargo_genes(uint64_t animal, uint8_t copy_a[240], uint8_t copy_b[240]);
 // animals but clones share it, so it tells one "Horse" from another.
 uint32_t cargo_dna(uint32_t key);
 
+// One animal from its game object (one the game draws, say): what the panel shows of it,
+// and whether it is hungry or tired. False if it does not look like an animal.
+bool cargo_animal(uint64_t animal, CargoAnimal *out, bool *hungry, bool *tired);
+
 // The game build has everything where the mod expects it (else no truck trading).
 bool cargo_ok(void);
 // The animals in my trailer now. Returns how many (0 .. max).

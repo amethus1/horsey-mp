@@ -32,3 +32,12 @@ void net_tick(void); // once a frame
 // This Mac's address on the local network ("" none), for players nearby.
 void net_lan_ip(char *out, size_t n);
 void net_close(void); // leave: the socket and any relay room
+
+// Games nearby (see net.c): a host's note to the local network, sent from the session
+// socket (also when it plays through a relay), and listening for them.
+#define NET_FIND_GROUP "239.255.72.77"
+#define NET_FIND_PORT 47799
+void net_beacon(const char *bind_host, const void *data, size_t len);
+bool net_find_listen(const char *bind_host); // true when listening (opens it once)
+int net_find_recv(void *buf, size_t cap, NetAddr *from); // -1 when nothing is waiting
+void net_find_close(void);

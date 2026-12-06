@@ -220,10 +220,47 @@ static void test_place(void) {
   CHECK_EQ_INT(sizeof(((Info *)0)->place), 20);
 }
 
+static void test_foal(void) {
+  uint8_t a[CARD_GENES], b[CARD_GENES];
+  char t[CARD_GENES][28];
+  // a common horse and a fast one with two narcolepsy alleles: every foal gets one of
+  // each, so a bit faster, and no narcolepsy (the lower allele wins)
+  card_plain(a);
+  card_plain(b);
+  b[card_k("SPEED_FACTOR")] = GENE_PAIR(3, 3);
+  b[card_k("NARCOLEPSY")] = GENE_PAIR(2, 2);
+  CHECK_EQ_INT(genes_foal(a, b, t, CARD_GENES), 1);
+  CHECK(!strcmp(t[0], "Speed x1.08"));
+  // both carry one fast allele: from common to fast
+  a[card_k("SPEED_FACTOR")] = GENE_PAIR(0, 3);
+  b[card_k("SPEED_FACTOR")] = GENE_PAIR(3, 0);
+  CHECK(genes_foal(a, b, t, CARD_GENES) >= 1);
+  CHECK(!strcmp(t[0], "Speed x1.00 to x1.33"));
+  // narcolepsy from both sides: sure; from one side with a carrier: half the foals
+  a[card_k("NARCOLEPSY")] = GENE_PAIR(2, 2);
+  CHECK_EQ_INT(genes_foal(a, b, t, CARD_GENES), 2);
+  CHECK(!strcmp(t[1], "Narcolepsy"));
+  b[card_k("NARCOLEPSY")] = GENE_PAIR(0, 2);
+  CHECK_EQ_INT(genes_foal(a, b, t, CARD_GENES), 2);
+  CHECK(!strcmp(t[1], "Narcolepsy 50%"));
+  // a quarter: both parents carry one long-legs allele
+  card_plain(a);
+  card_plain(b);
+  a[card_k("LEG_LENGTH")] = GENE_PAIR(2, 0);
+  b[card_k("LEG_LENGTH")] = GENE_PAIR(0, 2);
+  CHECK_EQ_INT(genes_foal(a, b, t, CARD_GENES), 2);
+  CHECK(!strcmp(t[1], "Long legs 25%"));
+  // never more than asked for; nothing when a card is not known
+  CHECK_EQ_INT(genes_foal(a, b, t, 1), 1);
+  b[3] = 0;
+  CHECK_EQ_INT(genes_foal(a, b, t, CARD_GENES), 0);
+}
+
 void test_genes(void) {
   test_parse();
   test_value();
   test_traits();
+  test_foal();
   test_card();
   test_nibbles();
   test_place();

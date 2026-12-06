@@ -42,6 +42,10 @@ void t_net_push(const void *data, int len);
 extern int t_net_sent;
 extern uint32_t t_net_from_ip;
 extern uint16_t t_net_from_port;
+// Games nearby: the last note net_beacon sent, and notes for net_find_recv.
+extern uint8_t t_beacon[256];
+extern int t_beacon_len, t_find_open;
+void t_find_push(const void *data, int len, uint32_t ip, uint16_t port);
 
 void test_race(void);
 void test_map(void);

@@ -1360,6 +1360,24 @@ void race_log_horses(void) {
   }
 }
 
+uint64_t race_horse_at(float px, float py, float box[4]) {
+  uint64_t key = 0;
+  float best = 1e30f;
+  for (int i = 0; i < g_nany_last; i++) {
+    const AnyHorse *a = &g_any_last[i];
+    if (!a->key || a->key >> 63) continue; // map sprites have no object
+    const float m = 4; // a little room round its parts
+    if (px < a->x0 - m || px > a->x1 + m || py < a->y0 - m || py > a->y1 + m) continue;
+    float area = (a->x1 - a->x0) * (a->y1 - a->y0); // the smallest of horses one behind another
+    if (area < best) {
+      best = area;
+      key = a->key;
+      box[0] = a->x0, box[1] = a->y0, box[2] = a->x1, box[3] = a->y1;
+    }
+  }
+  return key;
+}
+
 bool race_nearest_horse(float px, float py, float *cx, float *cy) {
   float best = 1e30f;
   for (int i = 0; i < g_nany_last; i++) {

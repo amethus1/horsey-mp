@@ -37,6 +37,11 @@ void genes_card(const uint8_t *copy_a, const uint8_t *copy_b, uint8_t card[CARD_
 // Short notes on what stands out ("Speed x1.33", "Long legs", "Narcolepsy"), most
 // telling first. Returns how many (0 if nothing is known).
 int genes_traits(const uint8_t card[CARD_GENES], char out[][24], int max);
+// A foal of two horses (their cards), if it takes one of each parent's two alleles of
+// every gene, at random: "Speed x0.90 to x1.20" (its least and most), then the other
+// notes, each with its chance unless sure ("Long legs 50%", "Narcolepsy"). Returns how
+// many (0 unless both cards are known).
+int genes_foal(const uint8_t ca[CARD_GENES], const uint8_t cb[CARD_GENES], char out[][28], int max);
 // The notes in one line, ", " between them ("" if nothing is known).
 void genes_line(const uint8_t card[CARD_GENES], char *out, size_t n);
 

@@ -202,5 +202,24 @@ void state_clean(State *s);
 // Who may send this (uses the session's roster, src/session.c).
 bool sender_ok(const Hdr *h, const NetAddr *from);
 
+// Games nearby: what a host tells the local network once a second (net_beacon). Its
+// own magic and a layout that never changes, so any version of the mod can read it
+// (and say a game needs another version).
+#define BEACON_MAGIC 0x42504d48u // "HMPB"
+typedef struct __attribute__((packed)) {
+  uint32_t magic;
+  uint8_t version; // the host's PROTO_VERSION
+  uint8_t players; // in the game now, the host too
+  uint8_t phase;   // PH_*
+  uint8_t flags;   // BEACON_RELAY: join with room through relay (else at the address it came from)
+  uint32_t id;     // the host's player id
+  char room[4];
+  char name[16];   // the host's name
+  char relay[48];
+} Beacon;
+#define BEACON_RELAY 1
+// buf as a Beacon, strings ended and checked; false if it is not one.
+bool beacon_read(const void *buf, int len, Beacon *out);
+
 // A place name from Info.place as it reads after "at" ("the Saloon", "Lasso-Mart").
 const char *place_text(const char *name);

@@ -133,10 +133,12 @@ static unsigned rand_below(unsigned n) { return arc4random_uniform(n); }
 
 static sock_t g_sock = BAD_SOCK;
 static int g_port;
+static bool g_beacon_set; // the session socket is set up for net_beacon
 
 bool net_open(const char *bind_host, int port) {
   if (!sock_init()) return false;
   if (g_sock != BAD_SOCK) close_sock(g_sock); // opened again: the old socket goes
+  g_beacon_set = false;
   g_sock = socket(AF_INET, SOCK_DGRAM, 0);
   if (g_sock == BAD_SOCK) {
     hmp_log("net: socket failed: %s", sock_strerror(sock_err()));
@@ -517,4 +519,97 @@ void net_close(void) {
   g_relay = false;
   g_relay_state = NET_RELAY_OFF;
   g_room[0] = 0;
+}
+
+// ---------------------------------------------------------------- games nearby
+//
+// A host says it is there once a second to the local network: a small packet to a
+// multicast group, one hop, from its session socket (so a player nearby can join it at
+// the address it came from). Copies not in a session listen on the group. The host's
+// own Mac hears it too, so copies side by side find each other; with HMP_BIND (tests)
+// it goes over the loopback only.
+
+static struct in_addr find_iface(const char *bind_host) {
+  struct in_addr a;
+  if (!bind_host || inet_pton(AF_INET, bind_host, &a) != 1) a.s_addr = htonl(INADDR_ANY);
+  return a; // INADDR_ANY: the system's choice (the network with the default route)
+}
+
+void net_beacon(const char *bind_host, const void *data, size_t len) {
+  if (g_sock == BAD_SOCK) return;
+  if (!g_beacon_set) {
+    g_beacon_set = true;
+#ifdef _WIN32
+    DWORD ttl = 1;
+#else
+    unsigned char ttl = 1;
+#endif
+    setsockopt(g_sock, IPPROTO_IP, IP_MULTICAST_TTL, (const char *)&ttl, sizeof ttl);
+    struct in_addr ifa = find_iface(bind_host);
+    if (ifa.s_addr != htonl(INADDR_ANY))
+      setsockopt(g_sock, IPPROTO_IP, IP_MULTICAST_IF, (const char *)&ifa, sizeof ifa);
+  }
+  struct sockaddr_in a;
+  memset(&a, 0, sizeof a);
+  a.sin_family = AF_INET;
+  a.sin_port = htons(NET_FIND_PORT);
+  inet_pton(AF_INET, NET_FIND_GROUP, &a.sin_addr);
+  if (sendto(g_sock, data, (int)len, 0, (struct sockaddr *)&a, sizeof a) < 0) {
+    static int s_errs;
+    if (s_errs++ < 3) hmp_log("net: game-nearby note not sent: %s", sock_strerror(sock_err()));
+  }
+}
+
+static sock_t g_find = BAD_SOCK;
+
+bool net_find_listen(const char *bind_host) {
+  if (g_find != BAD_SOCK) return true;
+  if (!sock_init()) return false;
+  sock_t s = socket(AF_INET, SOCK_DGRAM, 0);
+  if (s == BAD_SOCK) return false;
+  int on = 1; // every copy on this computer listens on the same port
+  setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char *)&on, sizeof on);
+#ifdef SO_REUSEPORT
+  setsockopt(s, SOL_SOCKET, SO_REUSEPORT, (const char *)&on, sizeof on);
+#endif
+  struct sockaddr_in a;
+  memset(&a, 0, sizeof a);
+  a.sin_family = AF_INET;
+  a.sin_port = htons(NET_FIND_PORT);
+#ifdef _WIN32
+  a.sin_addr.s_addr = htonl(INADDR_ANY); // Windows cannot bind to the group
+#else
+  inet_pton(AF_INET, NET_FIND_GROUP, &a.sin_addr); // the group's packets only
+#endif
+  struct ip_mreq m;
+  memset(&m, 0, sizeof m);
+  inet_pton(AF_INET, NET_FIND_GROUP, &m.imr_multiaddr);
+  m.imr_interface = find_iface(bind_host);
+  if (bind(s, (struct sockaddr *)&a, sizeof a) != 0 ||
+      setsockopt(s, IPPROTO_IP, IP_ADD_MEMBERSHIP, (const char *)&m, sizeof m) != 0) {
+    static int s_errs;
+    if (s_errs++ < 3) hmp_log("net: cannot listen for games nearby: %s", sock_strerror(sock_err()));
+    close_sock(s);
+    return false;
+  }
+  set_nonblocking(s);
+  g_find = s;
+  hmp_log("net: listening for games nearby");
+  return true;
+}
+
+int net_find_recv(void *buf, size_t cap, NetAddr *from) {
+  if (g_find == BAD_SOCK) return -1;
+  struct sockaddr_in a;
+  socklen_t al = sizeof a;
+  int n = (int)recvfrom(g_find, buf, (int)cap, 0, (struct sockaddr *)&a, &al);
+  if (n < 0) return -1;
+  from->ip = a.sin_addr.s_addr;
+  from->port = a.sin_port;
+  return n;
+}
+
+void net_find_close(void) {
+  if (g_find != BAD_SOCK) close_sock(g_find);
+  g_find = BAD_SOCK;
 }

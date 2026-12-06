@@ -119,6 +119,9 @@ const HorsePose *race_pose(int lane); // the horse in lane 0.. in the last frame
 void race_set_hidden(bool hidden);
 // Test aid: the centre of the horse drawn last frame nearest to (px, py), output px.
 bool race_nearest_horse(float px, float py, float *cx, float *cy);
+// The horse drawn under the point (output px), on any screen: its game object (the
+// animal, as in the trailer), and its box. 0 none.
+uint64_t race_horse_at(float px, float py, float box[4]);
 // Test aid: log the game objects of the horses drawn last frame, with their boxes.
 void race_log_horses(void);
 

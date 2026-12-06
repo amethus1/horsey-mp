@@ -1683,6 +1683,13 @@ static float panel_options(float x, float y, float w) {
     ui_tooltip("A soft chime when a race counts down and starts, when someone asks to trade, and for chat. "
                "Sound (top of the panel) mutes everything.");
   y += 18;
+  ui_text(x, y + 2, 8, C_DIM, "Horse cards");
+  if (ui_button(x + 92, y, 150, 13, g_horse_cards ? "on hover" : "off", g_horse_cards, true))
+    g_horse_cards = !g_horse_cards;
+  if (ui_hover(x + 92, y, 150, 13))
+    ui_tooltip("On hover: the mouse over a horse (ranch, Paddock, trailer, track) shows its age, hunger and genes. "
+               "Press B over one to pick it as a parent: the others then show what a foal of the two might get.");
+  y += 18;
   ui_text(x, y + 2, 8, C_DIM, "Bookie's tips");
   if (ui_button(x + 92, y, 150, 13, g_skip_tips ? "skip them" : "let him talk", g_skip_tips, true))
     g_skip_tips = !g_skip_tips;
@@ -1805,6 +1812,40 @@ static float offline_top(float x0, float y0, float pw) {
   return y + 5;
 }
 
+// Games nearby: hosts on this network (or this computer), each with Join.
+static float nearby_rows(float x, float y, float w) {
+  y = separator(x, y, w);
+  ui_text(x, y, 8, C_DIM, "Games nearby");
+  y += 12;
+  if (!g_nnearby) {
+    ui_text_fit(x, y, 8, C_DIM, w, "None on this network. A game hosted nearby shows here.");
+    return y + 12;
+  }
+  static const char *const k_phase[] = {"lobby", "starting", "racing", "results"};
+  for (int i = 0; i < g_nnearby; i++) {
+    const Beacon *b = &g_nearby[i].b;
+    bool same = b->version == PROTO_VERSION;
+    row_bg(x, y + 1, w, i, false);
+    ui_text_fit(x, y + 2, 8, C_INK, w - 150, "%s's game", b->name);
+    char st[48];
+    if (same) snprintf(st, sizeof st, "%d player%s, %s", b->players, b->players == 1 ? "" : "s", k_phase[b->phase & 3]);
+    else snprintf(st, sizeof st, "needs %s mod", b->version > PROTO_VERSION ? "a newer" : "an older");
+    ui_text_fit(x + w - 146, y + 2, 8, C_DIM, 92, "%s", st);
+    if (ui_button_style(x + w - 50, y, 50, 13, "Join", BTN_PRIMARY, false, same)) {
+      name_commit();
+      join_nearby(i);
+    }
+    if (ui_hover(x, y, w - 54, 13)) {
+      char a[64];
+      net_addr_str(&g_nearby[i].from, a, sizeof a);
+      if (b->flags & BEACON_RELAY) ui_tooltip("%s hosts through the relay %s, room %.4s.", b->name, b->relay, b->room);
+      else ui_tooltip("%s hosts at %s.", b->name, a);
+    }
+    y += 15;
+  }
+  return y;
+}
+
 static float panel_play(float x, float y, float w) {
   ui_text(x, y, 11, C_INK, "Play with friends");
   y += 16;
@@ -1835,6 +1876,7 @@ static float panel_play(float x, float y, float w) {
   ui_text_fit(x, y, 8, C_DIM, w, relay ? "Through the relay %s (Options)." : "Internet play: set a relay in Options.%s",
               relay ? g_relay_str : "");
   y += 12;
+  y = nearby_rows(x, y, w);
   y = old_warning(x, y, w);
   if (race_local()->on_map) { // fast travel works on your own too
     y = separator(x, y, w);
@@ -1858,11 +1900,107 @@ static void text_input(SDL_Renderer *r) {
 static void draw_panel(SDL_Renderer *r);
 
 // Each frame when not in a session: the panel (or its badge), notices, typing.
+// ---------------------------------------------------------------- horse cards
+//
+// The mouse over a horse the game draws (the ranch, the Paddock, the trailer, a
+// track): a card beside it with its name, age, hunger and genes. B over a horse makes
+// it the first parent; other horses' cards then say what a foal of the two might get.
+
+bool g_horse_cards = true; // Options
+static uint64_t g_hover_key; // the horse under the mouse (0 none), for B
+static struct {
+  uint64_t key;
+  char name[16];
+  uint8_t card[CARD_GENES];
+} g_parent;
+
+// B: the horse under the mouse is the first parent (again: not any more). False when
+// there is no horse under the mouse (the key is the game's).
+bool parent_key(void) {
+  if (!g_hover_key) return false;
+  if (g_parent.key == g_hover_key) {
+    memset(&g_parent, 0, sizeof g_parent);
+    return true;
+  }
+  CargoAnimal c;
+  bool hungry, tired;
+  if (!cargo_animal(g_hover_key, &c, &hungry, &tired)) return false;
+  g_parent.key = g_hover_key;
+  snprintf(g_parent.name, sizeof g_parent.name, "%s", c.name);
+  memcpy(g_parent.card, c.genes, sizeof g_parent.card);
+  return true;
+}
+
+static void draw_horse_card(SDL_Renderer *r) {
+  g_hover_key = 0;
+  if (!g_horse_cards || g_view_on || g_mouse_down || g_mouse_x < 0 || covered()) return;
+  float box[4];
+  uint64_t key = race_horse_at(g_mouse_x, g_mouse_y, box);
+  if (!key) return;
+  static uint64_t s_key, s_at;
+  static CargoAnimal c;
+  static bool ok, hungry, tired;
+  if (key != s_key || g_frame_n - s_at >= 15) { // read 4 times a second
+    s_key = key;
+    s_at = g_frame_n;
+    ok = cargo_animal(key, &c, &hungry, &tired);
+  }
+  if (!ok) return;
+  g_hover_key = key;
+  char t[CARD_GENES][24], f[8][28];
+  int nt = genes_traits(c.genes, t, 8), nf = 0;
+  bool foal = g_parent.key && g_parent.key != key;
+  if (foal) nf = genes_foal(g_parent.card, c.genes, f, 6);
+  ui_mouse(g_mouse_x, g_mouse_y);
+  ui_begin(r, g_out_w, g_out_h, false, 0, 0);
+  float k = ui_scale(), w = 156;
+  float h = 34 + (nt ? 11.0f * (float)nt : 11) + (foal ? 14 + 11.0f * (float)(nf ? nf : 1) : 0) + 12;
+  float x = box[2] / k + 8, y = box[1] / k;
+  if (x + w > ui_width() - 4) x = box[0] / k - w - 8; // beside it, on whichever side fits
+  if (x < 4) x = 4;
+  if (y + h > ui_height() - 4) y = ui_height() - 4 - h;
+  if (y < 4) y = 4;
+  bool parent = g_parent.key == key;
+  ui_box(x, y, w, h, parent ? C_GOLD : C_BAND, 0);
+  float tx = x + 7, ty = y + 5, tw = w - 14;
+  ui_text_fit(tx, ty, 10, C_INK, tw, "%s%s", c.name, parent ? " (parent)" : "");
+  ty += 14;
+  int left = c.age != 255 && c.max_age != 255 ? c.max_age - c.age : 99;
+  char st[64];
+  int n = c.age == 255 ? snprintf(st, sizeof st, "%s", strcmp(c.kind, "Horse") ? c.kind : "")
+          : c.max_age == 255 ? snprintf(st, sizeof st, "%d days old", c.age)
+                             : snprintf(st, sizeof st, "%d days old, %d left", c.age, left > 0 ? left : 0);
+  if (n > 0 && (hungry || tired))
+    snprintf(st + n, sizeof st - (size_t)n, "%s%s%s", st[0] ? ". " : "", hungry ? "Hungry" : "",
+             tired ? (hungry ? ", tired" : "Tired") : "");
+  ui_text_fit(tx, ty, 8, left <= 2 || hungry || tired ? C_RED : C_DIM, tw, "%s", st);
+  ty += 13;
+  if (!nt) {
+    ui_text_fit(tx, ty, 8, C_DIM, tw, "Genes not known");
+    ty += 11;
+  }
+  for (int i = 0; i < nt; i++, ty += 11) ui_text_fit(tx, ty, 8, C_INK, tw, "%s", t[i]);
+  if (foal) {
+    ty += 3;
+    ui_rect(tx, ty - 2, tw, 1, rgb(214, 208, 192));
+    ui_text_fit(tx, ty, 8, C_GOLD, tw, "A foal with %s:", g_parent.name);
+    ty += 11;
+    if (!nf) {
+      ui_text_fit(tx, ty, 8, C_DIM, tw, "genes not known");
+      ty += 11;
+    }
+    for (int i = 0; i < nf; i++, ty += 11) ui_text_fit(tx, ty, 8, C_INK, tw, "%s", f[i]);
+  }
+  ui_text_fit(tx, ty + 1, 7, C_DIM, tw, parent ? "B: unpick" : foal ? "B: pick this one instead" : "B: pick as a parent");
+  ui_end();
+}
+
 void draw_offline(SDL_Renderer *r) {
   toast_watch();
   if (g_off_panel) draw_panel(r);
   else draw_badge(r);
   draw_toasts(r, false);
+  draw_horse_card(r);
   ui_tooltip_draw(r, g_out_w, g_out_h);
   text_input(r);
   race_draw_cursor(r);
@@ -1916,6 +2054,7 @@ void panel_frame(SDL_Renderer *r, bool view) {
   chat_update();
   draw_chat(r, click_chat);
   draw_toasts(r, view);
+  draw_horse_card(r);
   ui_tooltip_draw(r, g_out_w, g_out_h);
   text_input(r);
   race_draw_cursor(r); // the game's cursor, again, over all of the mod's boxes
@@ -1963,6 +2102,10 @@ bool mp_event(const SDL_Event *e) {
     }
     if (g_sel && g_view_on && (e->key.scancode == 79 || e->key.scancode == 80)) { // Right, Left
       if (e->type == SDL_EVENT_KEY_DOWN) g_sel_step = e->key.scancode == 79 ? 1 : -1;
+      return true;
+    }
+    if (e->key.key == 'b' && !g_focus && g_hover_key) { // B over a horse: the first parent
+      if (e->type == SDL_EVENT_KEY_DOWN && !e->key.repeat && !parent_key()) return false;
       return true;
     }
     if (e->key.key == 't' && in_session()) { // T: say something

@@ -792,8 +792,95 @@ bool start_join(const char *addr) {
   return true;
 }
 
-// Once a frame in a session: the host's address, once its lookup is done.
+// ---------------------------------------------------------------- games nearby
+
+Nearby g_nearby[NEARBY_MAX];
+int g_nnearby;
+
+// Host: say so to the local network once a second (through a relay: once it has the
+// room's code, which is how players nearby join).
+static void beacon_tick(int64_t now) {
+  static int64_t s_next;
+  if (g_mode != MODE_HOST || now < s_next) return;
+  s_next = now + 1000;
+  bool relay = net_relay_state() != NET_RELAY_OFF;
+  if (relay && (net_relay_state() != NET_RELAY_READY || strlen(net_relay_code()) != 4)) return;
+  if (relay && strlen(g_relay_str) >= sizeof((Beacon *)0)->relay) return; // cannot say where
+  Beacon b;
+  memset(&b, 0, sizeof b);
+  b.magic = BEACON_MAGIC;
+  b.version = PROTO_VERSION;
+  b.players = 1;
+  for (int i = 0; i < MP_MAX; i++) b.players += g_slot[i].used && !g_slot[i].local;
+  b.phase = g_st.phase;
+  b.id = g_me.id;
+  snprintf(b.name, sizeof b.name, "%s", g_me.name);
+  if (relay) {
+    b.flags = BEACON_RELAY;
+    memcpy(b.room, net_relay_code(), 4);
+    snprintf(b.relay, sizeof b.relay, "%s", g_relay_str);
+  }
+  net_beacon(bind_addr(), &b, sizeof b);
+}
+
+// Not in a session, looking (the panel's Play tab): listen for hosts nearby, and
+// forget those not heard for a while. Else no listening.
+void nearby_tick(bool look) {
+  static int64_t s_retry;
+  int64_t now = now_ms();
+  if (g_mode != MODE_OFF || !look) {
+    net_find_close();
+    g_nnearby = 0;
+    return;
+  }
+  if (now >= s_retry && !net_find_listen(bind_addr())) s_retry = now + 5000;
+  uint8_t buf[256];
+  NetAddr from;
+  int n;
+  for (int k = 0; k < 32 && (n = net_find_recv(buf, sizeof buf, &from)) >= 0; k++) {
+    Beacon b;
+    if (!beacon_read(buf, n, &b) || b.id == g_me.id) continue;
+    int i = 0;
+    while (i < g_nnearby && g_nearby[i].b.id != b.id) i++;
+    if (i == g_nnearby) {
+      if (g_nnearby == NEARBY_MAX) continue;
+      g_nnearby++;
+      hmp_log("mp: a game nearby: %s's (%d players%s)", b.name, b.players, b.flags & BEACON_RELAY ? ", relay" : "");
+    }
+    g_nearby[i].b = b;
+    g_nearby[i].from = from;
+    g_nearby[i].seen = now;
+  }
+  for (int i = 0; i < g_nnearby;)
+    if (now - g_nearby[i].seen > 3500) g_nearby[i] = g_nearby[--g_nnearby];
+    else i++;
+}
+
+// Join game i of the list: by its room code through its relay, else at its address.
+bool join_nearby(int i) {
+  if (i < 0 || i >= g_nnearby || g_mode != MODE_OFF) return false;
+  const Beacon *b = &g_nearby[i].b;
+  if (b->version != PROTO_VERSION) {
+    note(b->version > PROTO_VERSION ? "that game has a newer mod: update yours" : "that game has an older mod");
+    return false;
+  }
+  char addr[64];
+  if (b->flags & BEACON_RELAY) {
+    if (strcmp(g_relay_str, b->relay)) { // their relay, to find their room
+      snprintf(g_relay_str, sizeof g_relay_str, "%s", b->relay);
+      cfg_save();
+    }
+    snprintf(addr, sizeof addr, "%.4s", b->room);
+  } else {
+    net_addr_str(&g_nearby[i].from, addr, sizeof addr);
+  }
+  return start_join(addr);
+}
+
+// Once a frame in a session: the host's address, once its lookup is done; the host's
+// note to players nearby.
 void session_tick(void) {
+  beacon_tick(now_ms());
   if (!g_host_looking) return;
   int r = net_lookup_poll(&g_host_addr);
   if (r == NET_LOOKUP_WAITING) return;

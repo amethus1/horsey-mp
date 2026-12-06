@@ -137,6 +137,13 @@ the bookie's tips) are kept in `build/run/NAME/mp.cfg`, and come back next time.
 If the host goes quiet for 8 seconds the panel says *Lost touch with the host* and
 offers **Rejoin**, which joins the same game again in one click.
 
+**Games nearby:** on the same network (or the same computer) there is nothing to
+type. A host tells the network it is there once a second, and the *Play* tab lists
+the games it hears under *Games nearby* (*Alice's game, 2 players, lobby*) with
+**Join**. A game hosted through a relay is joined with its room code through that
+relay (taken from the host if you have none set); one hosted without is joined at
+its address. Only the *Play* tab listens, and only outside a session.
+
 **The relay** (`tools/relay/relay.c`) lets friends meet across the internet without
 opening router ports: every player talks to it, and it passes packets on inside a
 room. It never looks inside them. Run it on any computer with a public address (a
@@ -377,6 +384,13 @@ days left*).
 
 **More, for anyone:**
 
+- **Horse cards**: hold the mouse over any horse the game draws (on the ranch, in the
+  Paddock, in the trailer, at a track) and a card beside it shows its name, its age
+  and days left, whether it is hungry or tired, and its genes. Press **B** over a
+  horse to pick it as a parent: every other horse's card then adds what a foal of
+  the two might get (*Speed x1.00 to x1.33, Long legs 25%*), worked out as if a foal
+  takes one of each parent's two alleles of each gene at random. B over it again
+  unpicks it. *Options: Horse cards* turns the cards off.
 - **Records: Mine** lists your horses: the ones in your trailer and the ones you left
   in a place no one lives in (the Old Abandoned Track, say), with where they are,
   their age (red when 2 days or fewer are left), their speed gene and their best time
@@ -395,7 +409,9 @@ game's horse in that lane), `mp horses N` (old track: horses to put out), `mp wa
 `mp end`, `mp go track|old`, `mp scene` (log where I am and the game's places),
 `mp enter N` (go into place N, from the map), `mp autoenter 0|1`, `mp next` (host: end the
 results), `mp autostart 0|1`, `mp mute 0|1`, `mp chime N` (play chime N), `mp skiptips 0|1`,
-`mp rejoin`, `mp roster` (log every animal and where it is), `mp leave`, `mp relay HOST:PORT|none`,
+`mp rejoin`, `mp roster` (log every animal and where it is), `mp nearby` (log the games
+nearby) and `mp nearby N` (join the Nth), `mp cards 0|1`, `mp hover X Y` (tests: put the mod's
+mouse there, as cards need: injected moves do not reach the mod) and `mp parent` (as B), `mp leave`, `mp relay HOST:PORT|none`,
 `mp say TEXT`, `mp chat` (open the Say bar), `mp type TEXT|enter|escape|backspace|paste|selectall` (into the focused text box), `mp esc` (the Escape key), `mp move X Y`, `mp wheel DY`, `mp tab race|records|options [horses|bettors|loans|trades|mine]`, `mp panel 0|1`, `mp lineup 0|1`, `mp view 0|1` (the race view on or off), `mp pick N` (inspect
 horse N on screen, 0 none), `mp options 0|1`. Trading: `mp trade NAME` (ask),
 `mp trade none`, `mp yes`, `mp no`, `mp offer CASH LASSOS`, `mp item I N` (offer N of
@@ -442,6 +458,10 @@ and UBSan; no game or SDL needed, and CI runs them on every push.
 - If a delivery confirmation is lost for a whole minute while the animal did arrive,
   both games end up with it (the giver gets it back rather than losing it). The same
   goes for a game that closes while an animal is on its way.
+- *Games nearby* uses multicast (239.255.72.77, port 47799, one hop). A network that
+  drops multicast (some guest or office Wi-Fi) lists nothing: type the code or address.
+- The foal preview is a guess at how the game passes genes on (one allele from each
+  parent), not read from its code.
 - *Mine* tells your horses from the neighbours' by where they are: a horse you leave
   in a place where someone lives is not listed.
 

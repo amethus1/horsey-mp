@@ -342,6 +342,27 @@ void state_clean(State *s) {
   }
 }
 
+static bool printable(char *str, size_t n) {
+  str[n - 1] = 0;
+  for (char *c = str; *c; c++)
+    if ((unsigned char)*c < 32 || (unsigned char)*c > 126) return false;
+  return true;
+}
+
+bool beacon_read(const void *buf, int len, Beacon *out) {
+  if (len != (int)sizeof *out) return false;
+  memcpy(out, buf, sizeof *out);
+  if (out->magic != BEACON_MAGIC || !out->id || !out->players || out->phase > PH_RESULTS) return false;
+  if (!printable(out->name, sizeof out->name) || !out->name[0]) return false;
+  if (!printable(out->relay, sizeof out->relay)) return false;
+  if (out->flags & BEACON_RELAY) {
+    for (int i = 0; i < 4; i++)
+      if (!((out->room[i] >= 'A' && out->room[i] <= 'Z') || (out->room[i] >= 'a' && out->room[i] <= 'z'))) return false;
+    if (!out->relay[0]) return false;
+  }
+  return true;
+}
+
 // A place's name as it reads after "at": "the Saloon", "Lasso-Mart", "home". Names
 // of a kind of place take "the"; the names of farms, shops and people's places do not.
 const char *place_text(const char *name) {

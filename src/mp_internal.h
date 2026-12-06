@@ -169,6 +169,17 @@ void cfg_save(void);
 void cfg_tick(void);
 bool host_lost(void);
 void rejoin(void);
+// Games nearby (session.c): hosts heard on the local network while not in a session.
+#define NEARBY_MAX 8
+typedef struct {
+  Beacon b;
+  NetAddr from; // where it came from: the host's address (unless it plays through a relay)
+  int64_t seen;
+} Nearby;
+extern Nearby g_nearby[NEARBY_MAX];
+extern int g_nnearby;
+void nearby_tick(bool look); // once a frame; look: the list is on screen
+bool join_nearby(int i);
 // The options other than the session's own (mp.c): one key=value line each.
 void opt_load(const char *key, const char *value);
 void opt_save(char *out, size_t n);
@@ -193,6 +204,8 @@ extern bool g_start_request;
 extern bool g_end_request;
 extern bool g_next_request; // host: the results are over (Next race)
 extern bool g_skip_tips;
+extern bool g_horse_cards; // a card on hovering a horse (panel.c)
+bool parent_key(void);      // B over a horse: it is the first parent (again: not)
 extern bool g_auto_start;   // host: start races by themselves once everyone is ready
 extern int g_repeat_stake;  // my last stake, and on what, for Repeat
 extern uint32_t g_repeat_on;

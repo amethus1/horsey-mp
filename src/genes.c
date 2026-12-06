@@ -175,6 +175,53 @@ int genes_traits(const uint8_t card[CARD_GENES], char out[][24], int max) {
   return n;
 }
 
+int genes_foal(const uint8_t ca[CARD_GENES], const uint8_t cb[CARD_GENES], char out[][28], int max) {
+  if (!g_ngene) genes_ready();
+  for (int k = 0; k < CARD_GENES; k++)
+    if (!(ca[k] & 0x10) || !(cb[k] & 0x10)) return 0;
+  // the four foals: allele i of the first parent with allele j of the second, for
+  // every gene at once (each gene's chances are its own, so the notes' are right)
+  uint8_t foal[4][CARD_GENES];
+  for (int c = 0; c < 4; c++)
+    for (int k = 0; k < CARD_GENES; k++) {
+      int a = (ca[k] >> (c & 1 ? 2 : 0)) & 3, b = (cb[k] >> (c & 2 ? 2 : 0)) & 3;
+      foal[c][k] = GENE_PAIR(a, b);
+    }
+  int n = 0;
+  float lo = 1e9f, hi = -1e9f, v, base;
+  for (int c = 0; c < 4; c++)
+    if (card_value(foal[c], 0, &v, &base)) {
+      if (v < lo) lo = v;
+      if (v > hi) hi = v;
+    }
+  if (lo <= hi && n < max) {
+    if (hi - lo < 0.005f) snprintf(out[n++], 28, "Speed x%.2f", (double)lo);
+    else snprintf(out[n++], 28, "Speed x%.2f to x%.2f", (double)lo, (double)hi);
+  }
+  // the other notes, and in how many of the four foals each shows
+  char seen[CARD_GENES * 2][24];
+  int count[CARD_GENES * 2], ns = 0;
+  for (int c = 0; c < 4; c++) {
+    char t[CARD_GENES][24];
+    int k = genes_traits(foal[c], t, CARD_GENES);
+    for (int i = 0; i < k; i++) {
+      if (!strncmp(t[i], "Speed x", 7)) continue;
+      int j = 0;
+      while (j < ns && strcmp(seen[j], t[i])) j++;
+      if (j == ns) {
+        if (ns == CARD_GENES * 2) continue;
+        snprintf(seen[ns], sizeof seen[ns], "%s", t[i]);
+        count[ns++] = 0;
+      }
+      count[j]++;
+    }
+  }
+  for (int j = 0; j < ns && n < max; j++)
+    if (count[j] == 4) snprintf(out[n++], 28, "%s", seen[j]);
+    else snprintf(out[n++], 28, "%s %d%%", seen[j], count[j] * 25);
+  return n;
+}
+
 void genes_line(const uint8_t card[CARD_GENES], char *out, size_t n) {
   char t[CARD_GENES][24];
   int k = genes_traits(card, t, CARD_GENES);
