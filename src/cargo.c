@@ -39,6 +39,7 @@ uintptr_t hmp_game_base(void); // hook.c
 #define F_REG_ADD 0x563f8
 #define F_REG_NAME 0x56748
 #define F_PUSH 0x3380
+#define F_TOOLBAR 0x3ecc0 // rebuilds the tool buttons from the item slots (leaf, game object in x0)
 #define ANIMAL_SIZE 0x480
 #define REC_SIZE 0x78
 #define TR_ANIMALS 0x120
@@ -65,6 +66,13 @@ static const struct {
     {0x39b1c, 0xd0000739}, // adrp/add of the trailer
     {0x39b20, 0x910b2339},
     {0x2c6f8, 0x17ffff74},
+    {0x3ecc0, 0xa9452009}, // tool bar rebuild: ldp x9, x8, [x0, #0x50]
+    {0x43fb8, 0x97ffeb42}, // ... one of the game's own calls to it
+    {0x5ca58, 0x90000628}, // adrp/add/ldr of the game object (Crispr+1202e8)
+    {0x5ca5c, 0x910ba108},
+    {0x5ca60, 0xf9400100},
+    {0x16f64, 0xb9431660}, // ldr w0, [x19, #0x314]: the money (mp.c)
+    {0x3ece0, 0xf9417c0a}, // ldr x10, [x0, #0x2f8]: the truck (mp.c, map.c)
 };
 
 __attribute__((unused)) static int g_ok = -1;
@@ -75,7 +83,8 @@ bool cargo_ok(void) {
 #else
   if (g_ok >= 0) return g_ok == 1;
   uintptr_t b = hmp_game_base();
-  g_ok = b != 0;
+  if (!b) return false; // not found yet: ask again later
+  g_ok = 1;
   for (size_t k = 0; g_ok && k < sizeof k_check / sizeof k_check[0]; k++) {
     uint32_t w = 0;
     if (!scan_read(b + k_check[k].off, &w, 4) || w != k_check[k].word) {
@@ -207,6 +216,13 @@ int cargo_item_get(int i) {
   return v[5] ? n : 0; // a tool the player never had shows nothing
 }
 
+// The game builds its tool bar from the slots when a scene starts; rebuild it now,
+// as the game itself does after buying or using a tool.
+static void toolbar_refresh(void) {
+  uint64_t g = rd64(at(G_GAME));
+  if (g && cargo_ok()) ((void (*)(uint64_t))at(F_TOOLBAR))(g);
+}
+
 bool cargo_item_add(int i, int delta) {
   uint64_t s = item_slot(i);
   int have = cargo_item_get(i);
@@ -215,6 +231,16 @@ bool cargo_item_add(int i, int delta) {
   uint8_t *p = (uint8_t *)s;
   memcpy(p, &n, 4);
   if (delta > 0) p[5] = 1;
+  toolbar_refresh();
+  return true;
+}
+
+bool cargo_item_forget(int i) {
+  uint64_t s = item_slot(i);
+  if (!s || cargo_item_get(i) < 0) return false;
+  memset((uint8_t *)s, 0, 4);
+  ((uint8_t *)s)[5] = 0;
+  toolbar_refresh();
   return true;
 }
 
@@ -323,6 +349,9 @@ bool cargo_unpack(const uint8_t *buf, int len, char name[16]) {
   uint64_t used = st[4] - st[3];
   memcpy(st, saved, sizeof saved);
   free(s);
+  // (On failure the half-made animal is not freed: it went through the game's
+  // constructor and load, which may have handed parts of it to other game objects, so
+  // freeing it could crash the game later. 1 KB, in a case that should not happen.)
   if (used != h.len) { // not the same format: keep the half-made animal out of the game
     hmp_log("cargo: %s did not load (%llu of %u bytes)", h.name, (unsigned long long)used, h.len);
     return false;

@@ -47,6 +47,8 @@ enum {
   S_OLD_BUTTON = 0x12388,  // its buttons: Race!, Restart, MAP
   S_BUTTON_BODY = 0x5b69c, // a button's coloured body (green for Race! and Restart)
   S_MAP_TILES = 0x45488,   // the map's ground tiles: the player is on the map
+  S_PADDOCK = 0x234bc,     // the Paddock's corral fence (also: we are in the Paddock). Its
+                           // horses are drawn by the same code as the old track's
   S_HORSE_BODY_A = 0x3240c, // the horse function calling its body function, which
   S_HORSE_BODY_B = 0x32450, // keeps the horse object (the caller's x19) at fp - 8
   S_HORSE_COAT = 0x31e78,  // inside a horse: its coat, a grid of small squares (spotted
@@ -59,7 +61,7 @@ static const uint32_t k_sites[] = {S_LANE_LINE,  S_START_LINE,  S_FINISH_POST, S
                                    S_LANE_NAME,  S_WIN_BUTTON,  S_PLACE_LABEL, S_TICKET, S_PRIZE,
                                    S_BOOTH,      S_RACE_BUTTON, S_OLD_START,   S_OLD_FINISH,
                                    S_OLD_HORSE,  S_OLD_NAME,    S_OLD_BUTTON,  S_BUTTON_BODY,
-                                   S_MAP_TILES,
+                                   S_MAP_TILES,  S_PADDOCK,
                                    S_CURSOR,     S_HORSE_COAT,  S_HORSE_CLOTH, S_HORSE_DIGIT,
                                    S_HORSE_BODY_A, S_HORSE_BODY_B};
 
@@ -117,6 +119,7 @@ static int g_labels; // place labels seen in this race
 static int g_since_btn; // frames since the race screen last drew Race! (shown or hidden)
 // the Old Abandoned Track, this frame
 static bool g_seen_old;
+static bool g_seen_paddock;
 // Name labels, one draw per letter in the game's UI font: the letters of a label share
 // their bottom (y1). Old track: one per horse on the start line; race track: one or two
 // lines per lane.
@@ -326,6 +329,8 @@ bool race_on_geometry(SDL_Texture *t, const float *xy, int xy_stride, const SDL_
     add_horse_call(ra, fp, n, xy, xy_stride, color, uv, uv_stride, nv);
   } else if (has(ra, n, S_OLD_HORSE)) {
     add_horse_call(ra, fp, n, xy, xy_stride, color, uv, uv_stride, nv);
+  } else if (has(ra, n, S_PADDOCK)) {
+    g_seen_paddock = true;
   } else if (has(ra, n, S_OLD_START)) {
     box_of(xy, xy_stride, nv, &x0, &y0, &x1, &y1);
     g_start_x = x0;
@@ -461,6 +466,30 @@ void race_end_frame(float scale) {
   int nraw = g_horse + 1 < LOCAL_MAX_LANES ? g_horse + 1 : LOCAL_MAX_LANES;
   for (int i = 0; i < LOCAL_MAX_LANES; i++) g_lane_raw[i] = i < nraw ? i : -1;
   L->trailer_horse = false;
+  L->in_paddock = g_seen_paddock && !old && scale > 0;
+  L->paddock_entered = false;
+  L->trailer_n = 0;
+  if (L->in_paddock) {
+    // a horse in the corral is entered; one standing in the trailer can be
+    for (int k = 0; k < nraw; k++) {
+      const RawHorse *h = &g_raw[k];
+      if (!h->ncalls) continue;
+      float cx = (h->minx + h->maxx) / 2 / scale, cy = (h->miny + h->maxy) / 2 / scale;
+      if (cx >= PADDOCK_X0 && cx <= PADDOCK_X1 && cy >= PADDOCK_Y0 && cy <= PADDOCK_Y1) {
+        L->paddock_entered = true;
+      } else if (cx > PADDOCK_X1 + 20.0f) {
+        if (!L->trailer_horse) {
+          L->trailer_horse = true;
+          L->trailer_wx = cx;
+          L->trailer_wy = cy;
+        }
+        if (L->trailer_n < 4) {
+          L->trailer_x[L->trailer_n] = cx;
+          L->trailer_y[L->trailer_n++] = cy;
+        }
+      }
+    }
+  }
   if (old) {
     // a lane for each horse on the start line, top to bottom: the horse standing on the
     // ground under its name (while a race runs, the same horse as at the start)
@@ -693,7 +722,7 @@ void race_end_frame(float scale) {
   g_seen_track = g_seen_ticket = g_seen_booth = g_seen_prize = false;
   g_prize_y = 1e30f;
   g_nracebtn = 0;
-  g_seen_old = g_seen_map = false;
+  g_seen_old = g_seen_map = g_seen_paddock = false;
   g_nold_lab = g_nmain_lab = 0;
   g_nobtn = 0;
   g_have_lane = g_have_start = g_have_finish = false;
@@ -879,6 +908,11 @@ bool pose_decode(const uint8_t *buf, int len, HorsePose *h) {
     bx = r_f32(&r);
     by = r_f32(&r);
   }
+  // from the network: numbers must be numbers (a NaN would stick in the camera)
+  if (!isfinite(h->progress) || !isfinite(ax) || !isfinite(ay) || !isfinite(bx) || !isfinite(by) ||
+      fabsf(h->progress) > 100.0f || fabsf(ax) > 1000.0f || fabsf(ay) > 1000.0f || fabsf(bx) > 1000.0f ||
+      fabsf(by) > 1000.0f)
+    return false;
   int n = r_u16(&r);
   for (int i = 0; i < n && r.ok; i++) {
     int ci = r_u8(&r), kind = r_u8(&r);
@@ -901,7 +935,7 @@ bool pose_decode(const uint8_t *buf, int len, HorsePose *h) {
       continue;
     }
     int nv = r_u8(&r);
-    if (h->nverts + nv > POSE_MAX_VERTS) return false;
+    if (h->nverts + nv > POSE_MAX_VERTS || nv % 3 || (kind != POSE_PLAIN && kind != POSE_DIGIT)) return false;
     c->nv = (uint16_t)nv;
     c->kind = (uint8_t)kind;
     h->ncalls++;

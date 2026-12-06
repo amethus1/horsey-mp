@@ -25,6 +25,7 @@ int cargo_list(CargoAnimal *out, int max);
 const char *cargo_item_name(int i, int n); // "lasso" / "lassos" for item i (0 .. ITEMS-1)
 int cargo_item_get(int i);                 // how many I have, -1 unknown
 bool cargo_item_add(int i, int delta);     // never below 0
+bool cargo_item_forget(int i);             // tests: the tool leaves the truck entirely
 
 // Packs the animal into buf (its name, its record and the game's own save of it).
 // Returns the length, or -1 (not in my trailer, buf too small, unknown build).

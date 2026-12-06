@@ -28,9 +28,11 @@
 
 #include <math.h>
 #include <stdarg.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #define MP_MAX 8
 #define NAME_LEN 16
@@ -49,10 +51,11 @@
 
 void hmp_click_world(float wx, float wy); // hook.c: click at game world coordinates
 void hmp_drag_world(float x1, float y1, float x2, float y2); // hook.c: hover, then drag
+void hmp_drag_world_hold(float x1, float y1, float x2, float y2, int hold, int steps); // ... long press
 
 enum { PH_LOBBY = 0, PH_COUNTDOWN, PH_RACING, PH_RESULTS };
-enum { PK_INFO = 1, PK_STATE, PK_PING, PK_PONG, PK_POSE, PK_BYE, PK_TRUCK, PK_CARGO, PK_ANIMAL, PK_GOT };
-#define PROTO_VERSION 8 // players need the same mod version to see each other
+enum { PK_INFO = 1, PK_STATE, PK_PING, PK_PONG, PK_POSE, PK_BYE, PK_TRUCK, PK_CARGO, PK_ANIMAL, PK_GOT, PK_CHAT, PK_LOAN };
+#define PROTO_VERSION 10 // players need the same mod version to see each other
 
 enum { MODE_OFF = 0, MODE_HOST, MODE_CLIENT };
 
@@ -70,7 +73,8 @@ typedef struct __attribute__((packed)) {
 typedef struct __attribute__((packed)) {
   int32_t cash;
   int16_t item[ITEMS];
-  uint16_t pad;
+  uint8_t lend; // bit k: animal[k] is lent, not given (it comes back, see the loans)
+  uint8_t pad;
   uint32_t animal[OFFER_ANIMALS]; // 0 = none
 } Offer;
 
@@ -243,7 +247,10 @@ static void note(const char *msg) {
 
 // ---------------------------------------------------------------- game money
 
+// Only on the game build the mod knows (cargo_ok checks the instructions that use
+// these places): elsewhere the same offsets could be anything.
 static int money_get(void) {
+  if (!cargo_ok()) return -1;
   uint64_t a;
   int32_t v;
   if (!scan_resolve(MONEY_PATH, &a) || !scan_read(a, &v, 4) || v < 0 || v > 1000000000) return -1;
@@ -252,7 +259,56 @@ static int money_get(void) {
 
 static bool money_set(int v) {
   uint64_t a;
-  return v >= 0 && scan_resolve(MONEY_PATH, &a) && scan_write_i32(a, v);
+  return v >= 0 && cargo_ok() && scan_resolve(MONEY_PATH, &a) && scan_write_i32(a, v);
+}
+
+// The session on the wire: only the players there are and the trades under way, not
+// the whole State (which has room for eight players and four trades): two players
+// fit in well under one network packet (about 1200 bytes travel whole on any path).
+//   [State up to p] [n x Info] [n x payout] [u8 count] [count x (u8 slot, Trade)]
+static int state_pack(const State *s, uint8_t *out, int cap) {
+  int n = s->n > MP_MAX ? MP_MAX : s->n, len = (int)offsetof(State, p);
+  int need = len + n * (int)(sizeof(Info) + 4) + 1 + TRADES * (int)(1 + sizeof(Trade));
+  if (need > cap) return -1;
+  memcpy(out, s, (size_t)len);
+  memcpy(out + len, s->p, sizeof(Info) * (size_t)n);
+  len += (int)sizeof(Info) * n;
+  memcpy(out + len, s->payout, 4 * (size_t)n);
+  len += 4 * n;
+  uint8_t *count = out + len++;
+  *count = 0;
+  for (int i = 0; i < TRADES; i++) {
+    if (s->trade[i].status == TR_FREE) continue;
+    out[len++] = (uint8_t)i;
+    memcpy(out + len, &s->trade[i], sizeof(Trade));
+    len += (int)sizeof(Trade);
+    (*count)++;
+  }
+  return len;
+}
+
+static bool state_unpack(const uint8_t *in, int len, State *s) {
+  int head = (int)offsetof(State, p);
+  if (len < head) return false;
+  State t;
+  memset(&t, 0, sizeof t);
+  memcpy(&t, in, (size_t)head);
+  int n = t.n, at = head;
+  if (n > MP_MAX || len < at + n * (int)(sizeof(Info) + 4) + 1) return false;
+  memcpy(t.p, in + at, sizeof(Info) * (size_t)n);
+  at += (int)sizeof(Info) * n;
+  memcpy(t.payout, in + at, 4 * (size_t)n);
+  at += 4 * n;
+  int nt = in[at++];
+  if (nt > TRADES || len != at + nt * (int)(1 + sizeof(Trade))) return false;
+  for (int k = 0; k < nt; k++) {
+    int i = in[at++];
+    if (i >= TRADES) return false;
+    memcpy(&t.trade[i], in + at, sizeof(Trade));
+    at += (int)sizeof(Trade);
+  }
+  *s = t;
+  return true;
 }
 
 // ---------------------------------------------------------------- packets
@@ -345,6 +401,7 @@ static void host_add_or_update(const Info *in, const NetAddr *from, int64_t now)
     char msg[96];
     snprintf(msg, sizeof msg, "%.16s joined", in->name);
     note(msg);
+    hmp_log("mp: player %08x is %.16s", in->id, in->name);
   }
   s->info = *in;
   s->info.name[NAME_LEN - 1] = 0;
@@ -431,6 +488,7 @@ static void host_results(int64_t now) {
   // Backers of the winner share the pool by their stakes; losing bets are lost. With
   // nobody on the winner, the pool goes to the winning horse's owner.
   g_npay = 0;
+  int64_t frac[MP_MAX]; // what rounding down left of each share
   for (int i = 0; i < MP_MAX && on_winner > 0; i++) {
     const Info *p = &g_slot[i].info;
     if (!g_slot[i].used || p->bet_race != s->race_id || p->bet <= 0 ||
@@ -438,7 +496,21 @@ static void host_results(int64_t now) {
       continue;
     g_pay_id[g_npay] = p->id;
     g_pay_amt[g_npay] = (int32_t)(pool * p->bet / on_winner);
+    frac[g_npay] = pool * p->bet % on_winner;
     g_npay++;
+  }
+  // the dollars rounding leaves over go, one each, to the largest fractions (ties:
+  // the earlier backer), so the whole pool is paid out
+  if (on_winner > 0) {
+    int64_t paid = 0;
+    for (int k = 0; k < g_npay; k++) paid += g_pay_amt[k];
+    for (int64_t left = pool - paid; left > 0 && g_npay > 0; left--) {
+      int best = 0;
+      for (int k = 1; k < g_npay; k++)
+        if (frac[k] > frac[best]) best = k;
+      g_pay_amt[best]++;
+      frac[best] = -1;
+    }
   }
   s->pool_to_owner = 0;
   if (on_winner == 0 && pool > 0 && winner && slot_by_id(winner)) {
@@ -515,6 +587,9 @@ static Offer offer_checked(const Info *p) {
   for (int k = 0; k < OFFER_ANIMALS; k++)
     for (int j = 0; j < k; j++)
       if (o.animal[k] == o.animal[j]) o.animal[k] = 0;
+  for (int k = 0; k < OFFER_ANIMALS; k++)
+    if (!o.animal[k]) o.lend &= (uint8_t)~(1u << k);
+  o.lend &= (1u << OFFER_ANIMALS) - 1;
   o.pad = 0;
   return o;
 }
@@ -642,8 +717,15 @@ static void host_update(int64_t now) {
   g_st_ms = now_ms();
   if (now - g_last_state_ms >= 100) {
     g_last_state_ms = now;
-    for (int i = 0; i < MP_MAX; i++)
-      if (g_slot[i].used && !g_slot[i].local) send_pk(&g_slot[i].addr, PK_STATE, s, sizeof *s);
+    static uint8_t wire[sizeof(State) + 64];
+    int wl = state_pack(s, wire, (int)sizeof wire);
+    static bool s_said;
+    if (!s_said && s->n >= 2) {
+      s_said = true;
+      hmp_log("mp: state packet %d bytes for %d players (Info %zu, State %zu)", wl, s->n, sizeof(Info), sizeof(State));
+    }
+    for (int i = 0; i < MP_MAX && wl > 0; i++)
+      if (g_slot[i].used && !g_slot[i].local) send_pk(&g_slot[i].addr, PK_STATE, wire, (size_t)wl);
   }
 }
 
@@ -676,6 +758,47 @@ static void on_pose(const Hdr *h, const uint8_t *body, int len, const uint8_t *r
 static void on_cargo(uint32_t from, const uint8_t *body, int len);
 static void on_animal(const Hdr *h, const uint8_t *body, int len);
 static void on_got(const Hdr *h, const uint8_t *body, int len);
+static void on_loan_call(const Hdr *h, const uint8_t *body, int len);
+static void on_chat(const Hdr *h, const uint8_t *body, int len);
+static const char *chat_recent(uint32_t id);
+
+static bool same_addr(const NetAddr *a, const NetAddr *b) { return a->ip == b->ip && a->port == b->port; }
+
+// Who may send this: a client hears only its host (which passes on the others'
+// packets); the host hears each player only from the address they joined from, and a
+// newcomer only saying hello. Anyone else who finds the port is ignored.
+static bool sender_ok(const Hdr *h, const NetAddr *from) {
+  if (!h->from) return false;
+  if (g_mode == MODE_CLIENT) return same_addr(from, &g_host_addr);
+  if (g_mode != MODE_HOST) return false;
+  const Slot *s = slot_by_id(h->from);
+  if (s) return !s->local && same_addr(&s->addr, from);
+  return h->type == PK_INFO || h->type == PK_PING || h->type == PK_BYE;
+}
+
+// A player's state as it came off the network: strings ended, counts and numbers
+// within what the rest of the mod expects.
+static void info_clean(Info *p) {
+  p->name[NAME_LEN - 1] = 0;
+  if (p->nh > MY_MAX_HORSES) p->nh = MY_MAX_HORSES;
+  if (p->bet_horse >= MY_MAX_HORSES) p->bet_horse = 0;
+  for (int k = 0; k < MY_MAX_HORSES; k++) {
+    p->hname[k][sizeof p->hname[k] - 1] = 0;
+    if (!isfinite(p->progress[k])) p->progress[k] = 0;
+    if (p->lane[k] >= 16) p->lane[k] = 0;
+  }
+  if (p->bet < 0) p->bet = 0;
+}
+
+static void state_clean(State *s) {
+  if (s->n > MP_MAX) s->n = MP_MAX;
+  if (s->phase > PH_RESULTS) s->phase = PH_LOBBY;
+  for (int i = 0; i < MP_MAX; i++) info_clean(&s->p[i]);
+  for (int i = 0; i < RACE_LANES; i++) {
+    if (s->lane_horse[i] >= MY_MAX_HORSES) s->lane_horse[i] = 0;
+    if (s->lane_place[i] < 0 || s->lane_place[i] > 8) s->lane_place[i] = 0;
+  }
+}
 
 // Host: pass a packet on, unchanged, to everyone but its sender.
 static void relay_all(const Hdr *h, const uint8_t *raw, int rawlen) {
@@ -693,7 +816,7 @@ static void receive(int64_t now) {
     if (n < (int)sizeof(Hdr)) continue;
     Hdr h;
     memcpy(&h, buf, sizeof h);
-    if (h.magic != MAGIC || h.version != PROTO_VERSION || h.from == g_me.id) continue;
+    if (h.magic != MAGIC || h.version != PROTO_VERSION || h.from == g_me.id || !sender_ok(&h, &from)) continue;
     const uint8_t *body = buf + sizeof h;
     int len = n - (int)sizeof h;
     switch (h.type) {
@@ -701,6 +824,8 @@ static void receive(int64_t now) {
       if (g_mode == MODE_HOST && len == (int)sizeof(Info)) {
         Info in;
         memcpy(&in, body, sizeof in);
+        if (in.id != h.from) break; // only their own
+        info_clean(&in);
         host_add_or_update(&in, &from, now);
       }
       break;
@@ -725,10 +850,9 @@ static void receive(int64_t now) {
       }
       break;
     case PK_STATE:
-      if (g_mode == MODE_CLIENT && len == (int)sizeof(State)) {
+      if (g_mode == MODE_CLIENT && state_unpack(body, len, &g_st)) {
         bool first = !g_st_ms;
-        memcpy(&g_st, body, sizeof g_st);
-        if (g_st.n > MP_MAX) g_st.n = MP_MAX;
+        state_clean(&g_st);
         g_st_ms = now;
         if (first) note("connected to the host");
       }
@@ -742,18 +866,24 @@ static void receive(int64_t now) {
           if (g_slot[i].used && !g_slot[i].local && g_slot[i].info.id != h.from)
             net_send(&g_slot[i].addr, buf, (size_t)n);
       break;
+    case PK_CHAT:
+      on_chat(&h, body, len);
+      if (g_mode == MODE_HOST) relay_all(&h, buf, n);
+      break;
     case PK_CARGO: // what is in their trailer (while they trade)
       on_cargo(h.from, body, len);
       if (g_mode == MODE_HOST) relay_all(&h, buf, n);
       break;
     case PK_ANIMAL: // an animal they gave me, or (host) someone else
     case PK_GOT:    // ... and the answer
+    case PK_LOAN:   // a lender asking for their animal back
       if (len >= 4) {
         uint32_t to;
         memcpy(&to, body, 4);
         if (to == g_me.id) {
           if (h.type == PK_ANIMAL) on_animal(&h, body, len);
-          else on_got(&h, body, len);
+          else if (h.type == PK_GOT) on_got(&h, body, len);
+          else on_loan_call(&h, body, len);
         } else if (g_mode == MODE_HOST) {
           Slot *s = slot_by_id(to);
           if (s && !s->local) net_send(&s->addr, buf, (size_t)n);
@@ -876,7 +1006,7 @@ static int64_t g_travel_ms; // when to drive in
 
 static void travel_start(int i) {
   uint64_t a;
-  if (!scan_resolve("Crispr+1202e8,2f8,28", &a)) {
+  if (!cargo_ok() || !scan_resolve("Crispr+1202e8,2f8,28", &a)) {
     note("could not find your truck");
     return;
   }
@@ -897,6 +1027,55 @@ static void travel_step(int64_t now) {
   const LocalRace *L = race_local();
   if (L->on_map) hmp_click_world(k_places[g_travel].ex, k_places[g_travel].ey);
   g_travel = -1;
+}
+
+// The main track: a racer with no horse entered is taken to the Paddock, where the mod
+// drags a horse from the trailer into the corral (the game's $25 entry, as the player
+// would) and goes back to the track. Twice at most per visit to the track; in the
+// Paddock it only acts when it brought the player there.
+static bool g_auto_enter = true;
+static int g_enter_trips, g_enter_drags;
+static int64_t g_enter_ms;
+
+static void paddock_step(int64_t now) {
+  const LocalRace *L = race_local();
+  if (L->on_map) { // a new visit
+    g_enter_trips = g_enter_drags = 0;
+    return;
+  }
+  if (!g_auto_enter || !g_me.racer || g_lane_manual || now < g_enter_ms || lane_any(g_me.id) >= 0) return;
+  if (L->on_track && L->course == COURSE_MAIN && !L->running && L->own_n == 0) {
+    if (g_enter_trips >= 2) return;
+    int m = money_get();
+    if (m >= 0 && m < 25) {
+      g_enter_trips = 2;
+      note("You need $25 to enter a horse at the race track");
+      return;
+    }
+    g_enter_trips++;
+    g_enter_drags = 0;
+    g_enter_ms = now + 3000;
+    hmp_click_world(PADDOCK_SIGN_X, PADDOCK_SIGN_Y);
+    hmp_log("mp: to the Paddock to enter a horse (trip %d)", g_enter_trips);
+  } else if (L->in_paddock && g_enter_trips > 0 && g_enter_trips <= 2) {
+    g_enter_ms = now + 3000;
+    if (L->paddock_entered) {
+      hmp_click_world(TRACK_SIGN_X, TRACK_SIGN_Y);
+      hmp_log("mp: horse entered, back to the track");
+    } else if (L->trailer_n > 0 && g_enter_drags < 2 && g_enter_drags < L->trailer_n + 1) {
+      // a horse the game refuses (hungry, tired) stays in the trailer: next try, the next horse
+      int k = g_enter_drags % L->trailer_n;
+      g_enter_drags++;
+      g_enter_ms = now + 5000;
+      hmp_drag_world_hold(L->trailer_x[k], L->trailer_y[k], (PADDOCK_X0 + PADDOCK_X1) / 2, (PADDOCK_Y0 + PADDOCK_Y1) / 2, 70, 60);
+      hmp_log("mp: entering a horse in the Paddock (try %d)", g_enter_drags);
+    } else {
+      g_enter_trips = 3; // no more this visit
+      note(L->trailer_horse ? "The Paddock would not take your horse (hungry or tired? see Options)"
+                            : "No horse in your trailer to enter");
+      hmp_click_world(TRACK_SIGN_X, TRACK_SIGN_Y);
+    }
+  }
 }
 
 static void race_actions(int64_t now) {
@@ -927,6 +1106,7 @@ static void race_actions(int64_t now) {
     hmp_drag_world(L->trailer_wx, L->trailer_wy, OLD_DROP_X, drop_y);
     hmp_log("mp: putting a horse on the old track's start line (%d of %d out)", L->own_n, want);
   }
+  paddock_step(now);
   if ((s->phase == PH_COUNTDOWN || s->phase == PH_RACING) && my_lane >= 0 &&
       g_started_race != s->race_id) {
     int64_t local_start = s->start_at - g_offset;
@@ -1183,44 +1363,183 @@ static Rgba entry_col(const Entry *e) {
   return hp ? hp->cloth : rgb(120, 120, 120);
 }
 
-// Each horse's record in this session (kept by every player from the results).
+// The record book: every horse that raced while I watched, and every player's bets.
+// Each player keeps their own book from the results they see, in HMP_HOME/records.txt,
+// so it lasts from one session to the next. Horses go by owner and horse name (player
+// ids change with each session).
 typedef struct {
-  uint32_t id;
+  char owner[NAME_LEN];
   char name[16];
-  int races, wins, best; // best: frames, -1 none
+  int races, wins, podium, best; // podium: 1st to 3rd; best: frames, -1 none
 } Rec;
-static Rec g_rec[48];
+typedef struct {
+  char name[NAME_LEN];
+  int bets, won; // bets placed, bets that paid
+  int net;       // money won minus money staked (a pool taken counts as won)
+} Bettor;
+#define REC_MAX 200
+#define BETTOR_MAX 64
+static Rec g_rec[REC_MAX];
 static int g_nrec;
+static Bettor g_bettor[BETTOR_MAX];
+static int g_nbettor;
 static uint32_t g_rec_race;
+static bool g_board; // the Records box is open
 
-static Rec *rec_for(uint32_t id, int h, bool create) {
+static void records_path(char *out, size_t n) { snprintf(out, n, "%s/records.txt", hmp_home()); }
+
+static void rec_key(uint32_t id, int h, char owner[NAME_LEN], char name[16]) {
   const Info *p = player(id);
-  char key[16];
-  if (p && h < MY_MAX_HORSES && p->hname[h][0]) snprintf(key, sizeof key, "%s", p->hname[h]);
-  else snprintf(key, sizeof key, "#%d", h + 1);
+  snprintf(owner, NAME_LEN, "%s", p ? p->name : "?");
+  if (p && h >= 0 && h < MY_MAX_HORSES && p->hname[h][0]) snprintf(name, 16, "%s", p->hname[h]);
+  else snprintf(name, 16, "Horse %d", h + 1);
+}
+
+static Rec *rec_find(const char *owner, const char *name, bool create) {
   for (int i = 0; i < g_nrec; i++)
-    if (g_rec[i].id == id && !strcmp(g_rec[i].name, key)) return &g_rec[i];
-  if (!create || g_nrec >= (int)(sizeof g_rec / sizeof g_rec[0])) return NULL;
+    if (!strcmp(g_rec[i].owner, owner) && !strcmp(g_rec[i].name, name)) return &g_rec[i];
+  if (!create) return NULL;
+  if (g_nrec >= REC_MAX) { // full: the horse with the fewest races makes room
+    int k = 0;
+    for (int i = 1; i < g_nrec; i++)
+      if (g_rec[i].races < g_rec[k].races) k = i;
+    g_rec[k] = g_rec[--g_nrec];
+  }
   Rec *r = &g_rec[g_nrec++];
   memset(r, 0, sizeof *r);
-  r->id = id;
+  snprintf(r->owner, sizeof r->owner, "%s", owner);
+  snprintf(r->name, sizeof r->name, "%s", name);
   r->best = -1;
-  snprintf(r->name, sizeof r->name, "%s", key);
   return r;
+}
+
+static Rec *rec_for(uint32_t id, int h, bool create) {
+  char owner[NAME_LEN], name[16];
+  rec_key(id, h, owner, name);
+  return rec_find(owner, name, create);
+}
+
+static Bettor *bettor_find(const char *name, bool create) {
+  for (int i = 0; i < g_nbettor; i++)
+    if (!strcmp(g_bettor[i].name, name)) return &g_bettor[i];
+  if (!create || g_nbettor >= BETTOR_MAX) return NULL;
+  Bettor *b = &g_bettor[g_nbettor++];
+  memset(b, 0, sizeof *b);
+  snprintf(b->name, sizeof b->name, "%s", name);
+  return b;
+}
+
+// Names are kept free of tabs and line breaks (the file is one record a line).
+static void clean_field(char *t) {
+  for (; *t; t++)
+    if (*t == '\t' || *t == '\n' || *t == '\r') *t = ' ';
+}
+
+static void records_load(void) {
+  char path[1024], line[256];
+  records_path(path, sizeof path);
+  FILE *f = fopen(path, "r");
+  if (!f) return;
+  while (fgets(line, sizeof line, f)) {
+    line[strcspn(line, "\r\n")] = 0;
+    char *field[8];
+    int n = 0;
+    for (char *c = line, *tok; n < 8 && (tok = strsep(&c, "\t"));) field[n++] = tok;
+    if (n == 7 && !strcmp(field[0], "H")) {
+      Rec *r = rec_find(field[1], field[2], true);
+      r->races = atoi(field[3]);
+      r->wins = atoi(field[4]);
+      r->podium = atoi(field[5]);
+      r->best = atoi(field[6]);
+    } else if (n == 5 && !strcmp(field[0], "B")) {
+      Bettor *b = bettor_find(field[1], true);
+      if (!b) continue;
+      b->bets = atoi(field[2]);
+      b->won = atoi(field[3]);
+      b->net = atoi(field[4]);
+    }
+  }
+  fclose(f);
+  hmp_log("mp: record book: %d horses, %d bettors", g_nrec, g_nbettor);
+}
+
+static void records_save(void) {
+  char path[1024], tmp[1040];
+  records_path(path, sizeof path);
+  snprintf(tmp, sizeof tmp, "%s.tmp", path);
+  FILE *f = fopen(tmp, "w");
+  if (!f) return;
+  fprintf(f, "# Horsey MP record book: H owner horse races wins podium best-frames / B name bets won net\n");
+  for (int i = 0; i < g_nrec; i++)
+    fprintf(f, "H\t%s\t%s\t%d\t%d\t%d\t%d\n", g_rec[i].owner, g_rec[i].name, g_rec[i].races, g_rec[i].wins,
+            g_rec[i].podium, g_rec[i].best);
+  for (int i = 0; i < g_nbettor; i++)
+    fprintf(f, "B\t%s\t%d\t%d\t%d\n", g_bettor[i].name, g_bettor[i].bets, g_bettor[i].won, g_bettor[i].net);
+  if (fclose(f) == 0) rename(tmp, path);
+}
+
+// Each player's stake in the race on now, noted while it runs: by the results a
+// player may already have settled theirs (the host's own does so at once).
+static struct {
+  uint32_t id;
+  int bet;
+} g_stake_seen[MP_MAX];
+static uint32_t g_stake_seen_race;
+
+static int stake_seen(uint32_t id) {
+  if (g_stake_seen_race != g_st.race_id) return 0;
+  for (int i = 0; i < MP_MAX; i++)
+    if (g_stake_seen[i].id == id) return g_stake_seen[i].bet;
+  return 0;
 }
 
 static void update_records(void) {
   const State *s = &g_st;
+  if (s->phase == PH_COUNTDOWN || s->phase == PH_RACING) {
+    if (g_stake_seen_race != s->race_id) memset(g_stake_seen, 0, sizeof g_stake_seen);
+    g_stake_seen_race = s->race_id;
+    for (int i = 0; i < s->n && i < MP_MAX; i++)
+      if (s->p[i].bet_race == s->race_id && s->p[i].bet > 0) g_stake_seen[i] = (typeof(g_stake_seen[0])){s->p[i].id, s->p[i].bet};
+  }
   if (s->phase != PH_RESULTS || g_rec_race == s->race_id) return;
   g_rec_race = s->race_id;
   for (int i = 0; i < RACE_LANES; i++) {
     if (!s->lane_id[i]) continue;
-    Rec *r = rec_for(s->lane_id[i], s->lane_horse[i], true);
-    if (!r) continue;
+    char owner[NAME_LEN], name[16];
+    rec_key(s->lane_id[i], s->lane_horse[i], owner, name);
+    clean_field(owner);
+    clean_field(name);
+    Rec *r = rec_find(owner, name, true);
     r->races++;
-    if (s->lane_place[i] == 1 && s->lane_frames[i] >= 0) r->wins++;
-    if (s->lane_frames[i] >= 0 && (r->best < 0 || s->lane_frames[i] < r->best)) r->best = s->lane_frames[i];
+    // the host's places count, also when nobody finished (ranked by distance then)
+    bool fin = s->lane_frames[i] >= 0;
+    if (s->lane_place[i] == 1) r->wins++;
+    if (s->lane_place[i] >= 1 && s->lane_place[i] <= 3) r->podium++;
+    if (fin && (r->best < 0 || s->lane_frames[i] < r->best)) r->best = s->lane_frames[i];
   }
+  for (int i = 0; i < s->n; i++) {
+    const Info *p = &s->p[i];
+    int stake = p->bet_race == s->race_id && p->bet > 0 ? p->bet : stake_seen(p->id);
+    bool bet = stake > 0;
+    if (!bet && s->payout[i] <= 0) continue;
+    char nm[NAME_LEN];
+    snprintf(nm, sizeof nm, "%s", p->name);
+    clean_field(nm);
+    Bettor *b = bettor_find(nm, true);
+    if (!b) continue;
+    if (bet) b->bets++;
+    if (bet && s->payout[i] > 0) b->won++;
+    b->net += s->payout[i] - stake;
+  }
+  records_save();
+}
+
+// Pari-mutuel odds: what a winning stake gets back, as a multiple ("3.2x"), from the
+// pool as it stands. "--" when nobody has backed the horse yet.
+static void odds_text(char *out, size_t n, int stake, int pool) {
+  if (stake <= 0 || pool <= 0) snprintf(out, n, "--");
+  else if (pool >= stake * 100) snprintf(out, n, "99x");
+  else snprintf(out, n, "%.1fx", (double)pool / stake);
 }
 
 static const char *place_name(int p) {
@@ -1282,10 +1601,10 @@ static void draw_card(SDL_Renderer *r, const Entry *en, int lane) {
   }
   const Rec *rc = rec_for(en->id, en->h, false);
   if (rc && rc->races)
-    ui_text(x, y, 8, C_INK, "%d race%s, %d win%s, best %.2fs", rc->races, rc->races == 1 ? "" : "s",
-            rc->wins, rc->wins == 1 ? "" : "s", rc->best >= 0 ? rc->best / 60.0 : 0.0);
+    ui_text(x, y, 8, C_INK, "%d race%s, %d win%s, %d top 3, best %.2fs", rc->races, rc->races == 1 ? "" : "s",
+            rc->wins, rc->wins == 1 ? "" : "s", rc->podium, rc->best >= 0 ? rc->best / 60.0 : 0.0);
   else
-    ui_text(x, y, 8, C_DIM, "No races yet this session");
+    ui_text(x, y, 8, C_DIM, "No races in my record book yet");
   y += 13;
   // where it is now
   char st[48];
@@ -1315,7 +1634,9 @@ static void draw_card(SDL_Renderer *r, const Entry *en, int lane) {
   bool mine = g_me.bet_on == en->id && g_me.bet_horse == en->h;
   bool can = lobby || s->phase == PH_COUNTDOWN;
   if (ui_button(x, y, 92, 15, mine ? "Backed" : "Back it", mine, can)) toggle_back(en->id, en->h);
-  ui_text(x + 100, y + 4, 8, C_DIM, "$%d on it", stake);
+  char od[12];
+  odds_text(od, sizeof od, stake, pool_now(false));
+  ui_text(x + 100, y + 4, 8, C_DIM, "$%d on it, pays %s", stake, od);
   ui_area(cx, cy, cw, ch); // a click on the card stays on the card
 }
 
@@ -1492,6 +1813,7 @@ static float separator(float x, float y, float w);
 static uint32_t g_trade_seen[16]; // trades already applied or noted (done or called off)
 static int g_trade_seen_n;
 static float g_trade_x0, g_trade_y0, g_trade_x1, g_trade_y1; // the trade box, output px
+static float g_board_x0, g_board_y0, g_board_x1, g_board_y1; // the Records box, output px
 static int64_t g_trade_note_ms;
 static char g_trade_note[160];
 
@@ -1640,7 +1962,8 @@ typedef struct {
   uint8_t data[PARCEL_CAP];
   int64_t first_ms, last_ms;
 } Parcel;
-static Parcel g_out[8]; // animals I gave, until the other game has them
+#define OUT_MAX 16 // two trades of four animals each, and loans going back, at once
+static Parcel g_out[OUT_MAX]; // animals I gave, until the other game has them
 static struct {
   uint32_t trade, from;
 } g_expect[8]; // trades whose animals I may receive
@@ -1669,12 +1992,164 @@ static void parcel_back(Parcel *p, const char *why) {
   p->used = false;
 }
 
+// ---- loans: an animal lent, not given (a stud for breeding, say). The lender keeps a
+// copy of it as it left. The borrower can give it back (Records box) or the lender ask
+// for it; when the borrower is not around, the lender can take the copy back instead.
+// Both sides keep their loans in HMP_HOME/loans.dat. Players go by name (their ids
+// change every session). A returned animal travels as a parcel with idx | 0x80.
+#define LOAN_MAX 8
+#define RETURN_BIT 0x80
+typedef struct {
+  bool used;
+  bool mine;            // I lent it out (else I borrowed it)
+  char other[NAME_LEN]; // the borrower or the lender
+  char name[16];        // the animal
+  uint32_t trade;
+  uint8_t idx;
+  bool sending;         // borrower: on its way back
+  int64_t since;        // when it was lent (time())
+  int len;              // lender: the animal as it left, to take back
+  uint8_t data[PARCEL_CAP];
+} Loan;
+static Loan g_loan[LOAN_MAX];
+
+static void loans_path(char *out, size_t n) { snprintf(out, n, "%s/loans.dat", hmp_home()); }
+
+static void loans_save(void) {
+  char path[1024], tmp[1040];
+  loans_path(path, sizeof path);
+  snprintf(tmp, sizeof tmp, "%s.tmp", path);
+  FILE *f = fopen(tmp, "wb");
+  if (!f) return;
+  uint32_t magic = 0x314e4c48u, n = LOAN_MAX, sz = sizeof(Loan); // "HLN1"
+  fwrite(&magic, 4, 1, f);
+  fwrite(&n, 4, 1, f);
+  fwrite(&sz, 4, 1, f);
+  fwrite(g_loan, sizeof g_loan, 1, f);
+  if (fclose(f) == 0) rename(tmp, path);
+}
+
+static void loans_load(void) {
+  char path[1024];
+  loans_path(path, sizeof path);
+  FILE *f = fopen(path, "rb");
+  if (!f) return;
+  uint32_t magic = 0, n = 0, sz = 0;
+  if (fread(&magic, 4, 1, f) == 1 && fread(&n, 4, 1, f) == 1 && fread(&sz, 4, 1, f) == 1 &&
+      magic == 0x314e4c48u && n == LOAN_MAX && sz == sizeof(Loan) && fread(g_loan, sizeof g_loan, 1, f) == 1) {
+    for (int i = 0; i < LOAN_MAX; i++) g_loan[i].sending = false;
+  } else {
+    memset(g_loan, 0, sizeof g_loan);
+  }
+  fclose(f);
+}
+
+static Loan *loan_new(void) {
+  for (int i = 0; i < LOAN_MAX; i++)
+    if (!g_loan[i].used) {
+      memset(&g_loan[i], 0, sizeof g_loan[i]);
+      g_loan[i].used = true;
+      g_loan[i].since = (int64_t)time(NULL);
+      return &g_loan[i];
+    }
+  return NULL;
+}
+
+static Loan *loan_find(bool mine, const char *other, uint32_t trade, int idx) {
+  for (int i = 0; i < LOAN_MAX; i++) {
+    Loan *l = &g_loan[i];
+    if (l->used && l->mine == mine && l->trade == trade && l->idx == idx && (!other || !strcmp(l->other, other)))
+      return l;
+  }
+  return NULL;
+}
+
+static const Info *player_named(const char *name) {
+  for (int i = 0; i < g_st.n; i++)
+    if (!strcmp(g_st.p[i].name, name) && g_st.p[i].id != g_me.id) return &g_st.p[i];
+  return NULL;
+}
+
+// Borrower: send it back (it must be in my trailer).
+static void loan_give_back(Loan *l) {
+  const Info *o = player_named(l->other);
+  if (!o) {
+    trade_say("%s is not here: %s goes back when they are", l->other, l->name);
+    return;
+  }
+  CargoAnimal c[CARGO_MAX];
+  int n = cargo_list(c, CARGO_MAX), k = -1;
+  for (int i = 0; i < n && k < 0; i++)
+    if (!strcmp(c[i].name, l->name)) k = i;
+  if (k < 0) {
+    trade_say("Put %s in your truck's trailer to give it back to %s", l->name, l->other);
+    return;
+  }
+  Parcel *p = NULL;
+  for (int j = 0; j < OUT_MAX && !p; j++)
+    if (!g_out[j].used) p = &g_out[j];
+  int len = p ? cargo_pack(c[k].key, p->data, PARCEL_CAP) : -1;
+  if (len <= 0 || !cargo_remove(c[k].key)) {
+    trade_say("%s could not be packed to go back", l->name);
+    return;
+  }
+  p->used = true;
+  p->to = o->id;
+  p->trade = l->trade;
+  p->idx = (uint8_t)(l->idx | RETURN_BIT);
+  p->len = len;
+  snprintf(p->name, sizeof p->name, "%s", l->name);
+  p->first_ms = now_ms();
+  parcel_send(p);
+  l->sending = true;
+  g_my_ncargo = cargo_list(g_my_cargo, CARGO_MAX);
+  trade_say("Giving %s back to %s...", l->name, l->other);
+}
+
+// Lender: ask for it back, or (borrower gone) take my copy back.
+static void loan_call_back(Loan *l) {
+  const Info *o = player_named(l->other);
+  if (o) {
+    uint8_t b[9];
+    memcpy(b, &o->id, 4);
+    memcpy(b + 4, &l->trade, 4);
+    b[8] = l->idx;
+    send_to(o->id, PK_LOAN, b, sizeof b);
+    trade_say("Asked %s to give %s back", l->other, l->name);
+    return;
+  }
+  char nm[16];
+  if (!cargo_unpack(l->data, l->len, nm)) {
+    trade_say("%s could not be made again in your game", l->name);
+    return;
+  }
+  trade_say("%s is back in your trailer (%s keeps theirs: they are not here to give it back)", nm, l->other);
+  l->used = false;
+  loans_save();
+  g_my_ncargo = cargo_list(g_my_cargo, CARGO_MAX);
+}
+
+static void on_loan_call(const Hdr *h, const uint8_t *body, int len) {
+  if (len != 9) return;
+  uint32_t trade;
+  memcpy(&trade, body + 4, 4);
+  const Info *o = player(h->from);
+  Loan *l = o ? loan_find(false, o->name, trade, body[8]) : NULL;
+  if (!l || l->sending) return;
+  trade_say("%s asks for %s back", o->name, l->name);
+  loan_give_back(l);
+}
+
 static void parcels_tick(void) {
   int64_t now = now_ms();
-  for (int i = 0; i < 8; i++) {
+  for (int i = 0; i < OUT_MAX; i++) {
     Parcel *p = &g_out[i];
     if (!p->used) continue;
-    if (now - p->first_ms > 60000) parcel_back(p, "did not get the animal in a minute");
+    if (now - p->first_ms > 60000) {
+      parcel_back(p, "did not get the animal in a minute");
+      for (int k = 0; k < LOAN_MAX && (p->idx & RETURN_BIT); k++)
+        if (g_loan[k].used && !g_loan[k].mine && g_loan[k].trade == p->trade) g_loan[k].sending = false;
+    }
     else if (now - p->last_ms > 700) parcel_send(p);
   }
 }
@@ -1683,12 +2158,26 @@ static void on_animal(const Hdr *h, const uint8_t *body, int len) {
   AnimalHdr a;
   if (len < (int)sizeof a) return;
   memcpy(&a, body, sizeof a);
-  if ((int)sizeof a + a.len != len || a.to != g_me.id || g_deaf) return;
+  if ((int)sizeof a + a.len != len || a.to != g_me.id || g_deaf || (a.idx & ~RETURN_BIT) >= OFFER_ANIMALS) return;
   bool expected = false;
-  for (int k = 0; k < 8; k++)
+  const Info *sender = player(h->from);
+  Loan *back = NULL; // a loan of mine coming back
+  if (a.idx & RETURN_BIT) {
+    back = sender ? loan_find(true, sender->name, a.trade, a.idx & 7) : NULL;
+    expected = back != NULL;
+  }
+  for (int k = 0; k < 8 && !(a.idx & RETURN_BIT); k++)
     if (g_expect[k].trade == a.trade && g_expect[k].from == h->from) expected = true;
-  if (!expected) return; // not from a trade I made with them (or not yet seen done)
-  uint32_t tag = a.trade * 8u + a.idx;
+  if (!expected) { // not from a trade I made with them (or not yet seen done)
+    if (a.idx & RETURN_BIT) { // a loan that is over: I have it back (1), or I took my copy back (2)
+      bool had = false;
+      for (int k = 0; k < 32; k++) had |= g_got[k] == ((a.trade * 8u + (a.idx & 7)) ^ 0x80000000u);
+      AnimalHdr got = {h->from, a.trade, a.idx, had ? 1 : 2, 0};
+      send_to(h->from, PK_GOT, &got, sizeof got);
+    }
+    return;
+  }
+  uint32_t tag = (a.trade * 8u + (a.idx & 7)) ^ (a.idx & RETURN_BIT ? 0x80000000u : 0);
   bool have = false;
   for (int k = 0; k < 32; k++)
     if (g_got[k] == tag) have = true;
@@ -1699,7 +2188,14 @@ static void on_animal(const Hdr *h, const uint8_t *body, int len) {
     ok = cargo_unpack(body + sizeof a, a.len, nm);
     if (ok) {
       g_got[g_got_n++ % 32] = tag;
-      trade_say("%s from %s is in your trailer now", nm, o ? o->name : "them");
+      if (back) {
+        back->used = false;
+        loans_save();
+        trade_say("%s is back from %s", nm, o ? o->name : "them");
+      } else {
+        trade_say("%s from %s is in your trailer now", nm, o ? o->name : "them");
+      }
+      g_my_ncargo = cargo_list(g_my_cargo, CARGO_MAX);
     } else {
       trade_say("An animal from %s could not be made in your game; it goes back to them", o ? o->name : "them");
     }
@@ -1713,14 +2209,27 @@ static void on_got(const Hdr *h, const uint8_t *body, int len) {
   if (len != (int)sizeof a) return;
   memcpy(&a, body, sizeof a);
   if (a.to != g_me.id) return;
-  for (int i = 0; i < 8; i++) {
+  for (int i = 0; i < OUT_MAX; i++) {
     Parcel *p = &g_out[i];
     if (!p->used || p->to != h->from || p->trade != a.trade || p->idx != a.idx) continue;
     if (a.ok) {
       hmp_log("mp: %s arrived", p->name);
       p->used = false;
+      if (p->idx & RETURN_BIT) {
+        const Info *o = player(h->from);
+        Loan *l = o ? loan_find(false, o->name, p->trade, p->idx & 7) : NULL;
+        if (l) {
+          l->used = false;
+          loans_save();
+        }
+        if (a.ok == 2) trade_say("%s had taken %s back already: the loan is over", o ? o->name : "They", p->name);
+        else trade_say("%s is back with %s", p->name, o ? o->name : "them");
+      }
     } else {
       parcel_back(p, "could not take the animal");
+      if (p->idx & RETURN_BIT)
+        for (int k = 0; k < LOAN_MAX; k++)
+          if (g_loan[k].used && !g_loan[k].mine && g_loan[k].trade == p->trade) g_loan[k].sending = false;
     }
   }
 }
@@ -1740,7 +2249,7 @@ static void offer_text(char *out, size_t n, const Offer *o, uint32_t giver) {
   for (int k = 0; k < OFFER_ANIMALS; k++) {
     if (!o->animal[k]) continue;
     const CargoAnimal *c = cargo_of(giver, o->animal[k]);
-    snprintf(buf[np], sizeof buf[np], "%s", c ? c->name : "an animal");
+    snprintf(buf[np], sizeof buf[np], "%s%s", c ? c->name : "an animal", o->lend & (1u << k) ? " (lent)" : "");
     np++;
   }
   for (int i = 0; i < np; i++) part[i] = buf[i];
@@ -1748,6 +2257,49 @@ static void offer_text(char *out, size_t n, const Offer *o, uint32_t giver) {
   if (!np) snprintf(out, n, "nothing");
   for (int i = 0; i < np; i++)
     snprintf(out + strlen(out), n - strlen(out), "%s%s", i == 0 ? "" : i == np - 1 ? " and " : ", ", part[i]);
+}
+
+// Trade history: every trade I made, in HMP_HOME/trades.txt (one line each); the
+// last few are shown in the Records box.
+#define HIST_N 6
+static char g_hist[HIST_N][200];
+static int g_nhist;
+
+static void hist_path(char *out, size_t n) { snprintf(out, n, "%s/trades.txt", hmp_home()); }
+
+static void hist_keep(const char *line) {
+  if (g_nhist == HIST_N) {
+    memmove(g_hist[0], g_hist[1], sizeof g_hist[0] * (HIST_N - 1));
+    g_nhist--;
+  }
+  snprintf(g_hist[g_nhist++], sizeof g_hist[0], "%s", line);
+}
+
+static void hist_load(void) {
+  char path[1024], line[256];
+  hist_path(path, sizeof path);
+  FILE *f = fopen(path, "r");
+  if (!f) return;
+  while (fgets(line, sizeof line, f)) {
+    line[strcspn(line, "\r\n")] = 0;
+    if (line[0]) hist_keep(line);
+  }
+  fclose(f);
+}
+
+static void hist_add(const char *with, const char *gave, const char *got) {
+  char when[32], line[256];
+  time_t now = time(NULL);
+  strftime(when, sizeof when, "%Y-%m-%d %H:%M", localtime(&now));
+  snprintf(line, sizeof line, "%s  %.16s: gave %s, got %s", when, with, gave, got);
+  hist_keep(line);
+  char path[1024];
+  hist_path(path, sizeof path);
+  FILE *f = fopen(path, "a");
+  if (f) {
+    fprintf(f, "%s\n", line);
+    fclose(f);
+  }
 }
 
 // Each frame: apply a trade the host has marked done, once.
@@ -1776,7 +2328,7 @@ static void trade_update(void) {
       for (int k = 0; k < OFFER_ANIMALS; k++) {
         if (!give.animal[k]) continue;
         Parcel *p = NULL;
-        for (int j = 0; j < 8 && !p; j++)
+        for (int j = 0; j < OUT_MAX && !p; j++)
           if (!g_out[j].used) p = &g_out[j];
         const CargoAnimal *c = cargo_of(g_me.id, give.animal[k]);
         int len = p ? cargo_pack(give.animal[k], p->data, PARCEL_CAP) : -1;
@@ -1791,10 +2343,35 @@ static void trade_update(void) {
         p->len = len;
         snprintf(p->name, sizeof p->name, "%s", c->name);
         p->first_ms = now_ms();
+        if (give.lend & (1u << k)) { // lent: keep a copy, to take back if need be
+          Loan *l = loan_new();
+          if (l) {
+            l->mine = true;
+            snprintf(l->other, sizeof l->other, "%s", on);
+            snprintf(l->name, sizeof l->name, "%s", c->name);
+            l->trade = t->id;
+            l->idx = (uint8_t)k;
+            l->len = len;
+            memcpy(l->data, p->data, (size_t)len);
+          }
+        }
         parcel_send(p);
       }
+      for (int k = 0; k < OFFER_ANIMALS; k++) { // borrowed: theirs to have back
+        if (!get.animal[k] || !(get.lend & (1u << k))) continue;
+        const CargoAnimal *c = cargo_of(other_id, get.animal[k]);
+        Loan *l = loan_new();
+        if (!l) continue;
+        l->mine = false;
+        snprintf(l->other, sizeof l->other, "%s", on);
+        snprintf(l->name, sizeof l->name, "%s", c ? c->name : "?");
+        l->trade = t->id;
+        l->idx = (uint8_t)k;
+      }
+      loans_save();
       bool animals_in = false;
       for (int k = 0; k < OFFER_ANIMALS; k++) animals_in |= get.animal[k] != 0;
+      hist_add(on, g1, g2);
       trade_say("Traded with %.16s: gave %s, got %s%s%s", on, g1, g2,
                 animals_in ? " (animals on their way)" : "",
                 !ok ? " (could not change your game!)" : missing ? " (an animal was no longer in your trailer)" : "");
@@ -1865,7 +2442,20 @@ static float my_offer_rows(float x, float y, Offer *my, char *tip, size_t tn) {
     if (ui_hover(bx, by, 90, 14))
       snprintf(tip, tn, "%s: %s, %d of %d days", c->name, c->kind[0] ? c->kind : "animal", c->age, c->max_age);
   }
-  return y + (float)((g_my_ncargo + 1) / 2) * 16;
+  y += (float)((g_my_ncargo + 1) / 2) * 16;
+  // each animal picked: given (the default) or only lent
+  for (int k = 0; k < OFFER_ANIMALS; k++) {
+    if (!my->animal[k]) continue;
+    const CargoAnimal *c = cargo_of(g_me.id, my->animal[k]);
+    bool lend = my->lend & (1u << k);
+    ui_text(x, y + 3, 8, C_DIM, "%.12s:", c ? c->name : "?");
+    if (ui_button(x + 96, y, 40, 13, "give", !lend, true)) my->lend &= (uint8_t)~(1u << k);
+    if (ui_button(x + 140, y, 40, 13, "lend", lend, true)) my->lend |= (uint8_t)(1u << k);
+    if (ui_hover(x + 140, y, 40, 13))
+      snprintf(tip, tn, "Lend: it comes back when they give it back or you ask");
+    y += 15;
+  }
+  return y;
 }
 
 // What they give, as text. Returns the y below.
@@ -1886,7 +2476,8 @@ static float their_offer_rows(float x, float y, const Offer *o, uint32_t them) {
     const CargoAnimal *c = cargo_of(them, o->animal[k]);
     if (c) {
       float w = ui_text(x, y + 3, 8, C_BLUE, "%.15s", c->name);
-      ui_text(x + w + 4, y + 3, 8, C_DIM, "%s, %d of %d days", c->kind[0] ? c->kind : "animal", c->age, c->max_age);
+      if (o->lend & (1u << k)) ui_text(x + w + 4, y + 3, 8, C_GREEN, "lent to you, %d of %d days", c->age, c->max_age);
+      else ui_text(x + w + 4, y + 3, 8, C_DIM, "%s, %d of %d days", c->kind[0] ? c->kind : "animal", c->age, c->max_age);
     } else {
       ui_text(x, y + 3, 8, C_BLUE, "an animal");
     }
@@ -2023,9 +2614,292 @@ static void map_players(void) {
   for (int i = 0; i < g_st.n; i++) {
     const Info *p = &g_st.p[i];
     if (p->id == g_me.id) continue;
-    char d[80];
+    char d[120];
     doing_of(p, d, sizeof d);
+    const char *said = chat_recent(p->id);
+    if (said[0]) snprintf(d, sizeof d, "\"%.100s\"", said);
     map_player(p->id, p->name, d, k_col[i % 8]);
+  }
+}
+
+// Session setup (at the end of the file), for the panel.
+static void set_name(const char *name);
+static void cfg_save(void);
+static bool start_host(int port);
+static bool start_join(const char *addr);
+static void leave_session(const char *why);
+static char g_relay_str[96]; // the relay to meet through, "" none
+
+// ---------------------------------------------------------------- typing
+
+// A line the player types into (the join code, their name, chat). While one has the
+// keyboard, keys go to it and not to the game.
+typedef struct {
+  char s[64];
+  int max;      // longest it may get (< sizeof s)
+  bool entered; // Return was pressed: the owner reads s and clears this
+} Field;
+static Field *g_focus;
+
+static void field_draw(float x, float y, float w, Field *f, const char *placeholder) {
+  bool on = g_focus == f;
+  ui_rect(x, y, w, 14, rgb(255, 255, 255));
+  ui_frame(x, y, w, 14, 1, on ? C_BLUE : rgb(160, 150, 130));
+  bool caret = on && (g_frame_n / 30) % 2 == 0;
+  if (f->s[0]) ui_text(x + 3, y + 3, 8, C_INK, "%s%s", f->s, caret ? "_" : "");
+  else ui_text(x + 3, y + 3, 8, C_DIM, "%s", on ? (caret ? "_" : "") : placeholder);
+  if (ui_area(x, y, w, 14)) g_focus = f;
+}
+
+// US keyboard: the character a key types, 0 none.
+static char key_char(uint32_t key, bool shift) {
+  if (key >= 'a' && key <= 'z') return (char)(shift ? key - 32 : key);
+  static const char plain[] = "1234567890-=[];',./` ", shifted[] = "!@#$%^&*()_+{}:\"<>?~ ";
+  const char *p = key < 128 ? strchr(plain, (int)key) : NULL;
+  if (!p || !key) return 0;
+  return shift ? shifted[p - plain] : *p;
+}
+
+// A key while a field has the keyboard. Always taken.
+static void field_key(const SDL_KeyboardEvent *k) {
+  if (k->type != SDL_EVENT_KEY_DOWN || !g_focus) return;
+  Field *f = g_focus;
+  size_t n = strlen(f->s);
+  if (k->scancode == 42) { // Backspace
+    if (n) f->s[n - 1] = 0;
+  } else if (k->scancode == 40 || k->scancode == 88) { // Return, keypad Enter
+    f->entered = true;
+    g_focus = NULL;
+  } else if (k->scancode == 41) { // Escape
+    g_focus = NULL;
+  } else {
+    char c = key_char(k->key, (k->mod & 0x3) != 0);
+    int max = f->max > 0 && f->max < (int)sizeof f->s ? f->max : (int)sizeof f->s - 1;
+    if (c && (int)n < max) {
+      f->s[n] = c;
+      f->s[n + 1] = 0;
+    }
+  }
+}
+
+// ---------------------------------------------------------------- chat
+
+// One line at a time (PK_CHAT, 96 bytes of text), passed on by the host. The last
+// lines show at the bottom of the screen for a while, and over the sender's truck
+// on the map. T (or the panel's Say box) starts a line; the panel has quick shouts.
+#define CHAT_LINES 6
+#define CHAT_LEN 96
+typedef struct {
+  uint32_t id;
+  char who[NAME_LEN + 1];
+  char text[CHAT_LEN];
+  int64_t ms;
+} ChatLine;
+static ChatLine g_chat[CHAT_LINES]; // newest first
+static Field g_chat_field = {.max = 80};
+static const char *k_shouts[] = {"Go go go!", "Nice horse!", "Rematch?", "Ha ha!", "Good race!"};
+
+static void chat_add(uint32_t id, const char *who, const char *text) {
+  memmove(&g_chat[1], &g_chat[0], sizeof g_chat[0] * (CHAT_LINES - 1));
+  ChatLine *c = &g_chat[0];
+  c->id = id;
+  snprintf(c->who, sizeof c->who, "%s", who);
+  snprintf(c->text, sizeof c->text, "%s", text);
+  c->ms = now_ms();
+  hmp_log("chat: %s: %s", c->who, c->text);
+}
+
+static void chat_send(const char *text) {
+  static int64_t last;
+  while (*text == ' ') text++;
+  if (!*text || !in_session() || now_ms() - last < 400) return;
+  last = now_ms();
+  char body[CHAT_LEN] = {0};
+  snprintf(body, sizeof body, "%s", text);
+  send_all(PK_CHAT, body, sizeof body);
+  chat_add(g_me.id, g_me.name, body);
+}
+
+static void on_chat(const Hdr *h, const uint8_t *body, int len) {
+  if (len != CHAT_LEN) return;
+  char text[CHAT_LEN];
+  memcpy(text, body, sizeof text);
+  text[CHAT_LEN - 1] = 0;
+  for (char *p = text; *p; p++)
+    if ((unsigned char)*p < ' ' || (unsigned char)*p > '~') *p = '?';
+  const Info *p = player(h->from);
+  chat_add(h->from, p ? p->name : "someone", text);
+}
+
+// Their last line, while it is fresh ("" none).
+static const char *chat_recent(uint32_t id) {
+  for (int i = 0; i < CHAT_LINES; i++)
+    if (g_chat[i].id == id && g_chat[i].ms && now_ms() - g_chat[i].ms < 6000) return g_chat[i].text;
+  return "";
+}
+
+// The chat lines at the bottom of the screen, and the line being typed (T).
+static void draw_chat(SDL_Renderer *r, bool click) {
+  bool typing = g_focus == &g_chat_field;
+  int64_t now = now_ms();
+  int show = 0;
+  for (int i = 0; i < CHAT_LINES; i++)
+    if (g_chat[i].ms && (typing || now - g_chat[i].ms < 12000)) show = i + 1;
+  if (!show && !typing) return;
+  ui_mouse(g_mouse_x, g_mouse_y);
+  ui_begin(r, g_out_w, g_out_h, click && typing, g_click_x, g_click_y);
+  float x = 100, y = ui_height() - 24;
+  if (g_panel_x1 > 0) x = g_panel_x1 / ui_scale() + 10; // beside the open panel, not over it
+  if (typing) {
+    ui_rect(x - 4, y - 3, 300, 20, C_PAPER);
+    ui_text(x, y + 3, 8, C_DIM, "Say");
+    field_draw(x + 24, y, 268, &g_chat_field, "");
+    y -= 4;
+  }
+  for (int i = 0; i < show; i++) {
+    const ChatLine *c = &g_chat[i];
+    y -= 13;
+    char line[160];
+    snprintf(line, sizeof line, "%s: %s", c->who, c->text);
+    float w = ui_text_w(8, line);
+    ui_rect(x - 4, y - 2, w + 8, 12, (Rgba){252, 250, 240, 200});
+    float nw = ui_text(x, y, 8, c->id == g_me.id ? C_GREEN : C_BLUE, "%s:", c->who);
+    ui_text(x + nw + 4, y, 8, C_INK, "%s", c->text);
+  }
+  ui_end();
+}
+
+// The Records box (panel: Records): the best horses in my record book, and who has
+// done best at betting.
+static int rec_rank(const void *a, const void *b) {
+  const Rec *x = a, *y = b;
+  if (x->wins != y->wins) return y->wins - x->wins;
+  if (x->podium != y->podium) return y->podium - x->podium;
+  int bx = x->best < 0 ? 1 << 30 : x->best, by = y->best < 0 ? 1 << 30 : y->best;
+  if (bx != by) return bx - by;
+  return y->races - x->races;
+}
+static int bettor_rank(const void *a, const void *b) {
+  const Bettor *x = a, *y = b;
+  return y->net - x->net;
+}
+
+static void draw_board(SDL_Renderer *r, bool click) {
+  g_board_x0 = g_board_y0 = g_board_x1 = g_board_y1 = 0;
+  if (!g_board) return;
+  ui_mouse(g_mouse_x, g_mouse_y);
+  ui_begin(r, g_out_w, g_out_h, click, g_click_x, g_click_y);
+  float bw = 330, x0 = g_panel_x1 > 0 ? g_panel_x1 / ui_scale() + 10 : 10, y0 = 30;
+  if (g_trade_y1 > 0) y0 = g_trade_y1 / ui_scale() + 6; // under the trade box (last frame's)
+  if (x0 + bw > ui_width() - 4) x0 = ui_width() - 4 - bw;
+  float x = x0 + 10, y = y0 + 10, w = bw - 20;
+  static float last_h = 100;
+  ui_rect(x0, y0, bw, last_h, C_PAPER);
+  ui_frame(x0, y0, bw, last_h, 1, rgb(160, 150, 130));
+  ui_text(x, y, 10, C_BLUE, "RECORD BOOK");
+  if (ui_button(x + w - 44, y - 2, 44, 13, "Close", false, true)) g_board = false;
+  y += 18;
+  Rec top[REC_MAX];
+  int n = g_nrec;
+  memcpy(top, g_rec, sizeof top[0] * (size_t)n);
+  qsort(top, (size_t)n, sizeof top[0], rec_rank);
+  ui_text(x, y, 8, C_DIM, "Horse");
+  ui_text(x + 104, y, 8, C_DIM, "Owner");
+  ui_text(x + 180, y, 8, C_DIM, "Won");
+  ui_text(x + 210, y, 8, C_DIM, "Top3");
+  ui_text(x + 246, y, 8, C_DIM, "Best");
+  y += 12;
+  if (!n) {
+    ui_text(x, y, 8, C_DIM, "No races yet. Every race you see goes in here.");
+    y += 12;
+  }
+  for (int i = 0; i < n && i < 10; i++) {
+    const Rec *rc = &top[i];
+    Rgba c = !strcmp(rc->owner, g_me.name) ? C_BLUE : C_INK;
+    ui_text(x, y, 8, c, "%d. %.10s", i + 1, rc->name);
+    ui_text(x + 104, y, 8, C_DIM, "%.10s", rc->owner);
+    ui_text(x + 180, y, 8, c, "%d/%d", rc->wins, rc->races);
+    ui_text(x + 214, y, 8, c, "%d", rc->podium);
+    if (rc->best >= 0) ui_text(x + 246, y, 8, c, "%.2fs", rc->best / 60.0);
+    else ui_text(x + 246, y, 8, C_DIM, "-");
+    y += 12;
+  }
+  y = separator(x, y + 2, w);
+  Bettor bt[BETTOR_MAX];
+  int nb = g_nbettor;
+  memcpy(bt, g_bettor, sizeof bt[0] * (size_t)nb);
+  qsort(bt, (size_t)nb, sizeof bt[0], bettor_rank);
+  ui_text(x, y, 8, C_DIM, "Bettor");
+  ui_text(x + 104, y, 8, C_DIM, "Bets won");
+  ui_text(x + 180, y, 8, C_DIM, "Up / down");
+  y += 12;
+  if (!nb) {
+    ui_text(x, y, 8, C_DIM, "No bets yet.");
+    y += 12;
+  }
+  for (int i = 0; i < nb && i < 6; i++) {
+    const Bettor *b = &bt[i];
+    ui_text(x, y, 8, !strcmp(b->name, g_me.name) ? C_BLUE : C_INK, "%d. %.14s", i + 1, b->name);
+    ui_text(x + 104, y, 8, C_INK, "%d of %d", b->won, b->bets);
+    ui_text(x + 180, y, 8, b->net > 0 ? C_GREEN : b->net < 0 ? C_RED : C_DIM, "%s$%d", b->net < 0 ? "-" : "+",
+            b->net < 0 ? -b->net : b->net);
+    y += 12;
+  }
+  y = separator(x, y + 2, w);
+  ui_text(x, y, 8, C_DIM, "Loans");
+  y += 12;
+  int nl = 0;
+  for (int i = 0; i < LOAN_MAX; i++) {
+    Loan *l = &g_loan[i];
+    if (!l->used) continue;
+    nl++;
+    bool here = player_named(l->other) != NULL;
+    if (l->mine) {
+      ui_text(x, y + 2, 8, C_INK, "%.12s lent to %.10s", l->name, l->other);
+      if (ui_button(x + w - 70, y, 70, 12, here ? "Ask back" : "Take back", false, true)) loan_call_back(l);
+    } else {
+      ui_text(x, y + 2, 8, C_INK, "%.12s from %.10s", l->name, l->other);
+      if (ui_button(x + w - 70, y, 70, 12, l->sending ? "Sending" : "Give back", l->sending, here && !l->sending))
+        loan_give_back(l);
+    }
+    y += 14;
+  }
+  if (!nl) {
+    ui_text(x, y, 8, C_DIM, "None. In a trade, an animal can be lent: it comes back.");
+    y += 12;
+  }
+  y = separator(x, y + 2, w);
+  ui_text(x, y, 8, C_DIM, "My last trades");
+  y += 12;
+  if (!g_nhist) {
+    ui_text(x, y, 8, C_DIM, "None yet. Click a player's truck to trade.");
+    y += 12;
+  }
+  for (int i = g_nhist - 1; i >= 0 && i >= g_nhist - 4; i--) {
+    // "2026-12-05 19:40  Bob: gave ..., got ...": the day is left out, the rest
+    // cut to the box (whole in trades.txt)
+    const char *l = strlen(g_hist[i]) > 11 ? g_hist[i] + 11 : g_hist[i];
+    ui_text(x, y, 8, C_INK, "%.52s", l);
+    y += 12;
+  }
+  y += 4;
+  ui_text(x, y, 8, C_DIM, "Kept in this copy's records.txt and trades.txt.");
+  y += 12;
+  last_h = y - y0 + 6;
+  ui_area(x0, y0, bw, last_h); // a click in the box stays in the box
+  g_board_x0 = x0 * ui_scale();
+  g_board_y0 = y0 * ui_scale();
+  g_board_x1 = (x0 + bw) * ui_scale();
+  g_board_y1 = (y0 + last_h) * ui_scale();
+  ui_end();
+}
+
+// Each frame: a line typed in the Say box (panel or T) goes out.
+static void chat_update(void) {
+  if (g_chat_field.entered) {
+    g_chat_field.entered = false;
+    chat_send(g_chat_field.s);
+    g_chat_field.s[0] = 0;
   }
 }
 
@@ -2041,7 +2915,7 @@ static void status_line(char *t, size_t tn, char *hint, size_t hn, Rgba *col) {
   const Info *host = s->n ? &s->p[0] : NULL; // the host is the first in the list
   if (g_mode == MODE_OFF) {
     snprintf(t, tn, "Not in a session");
-    snprintf(hint, hn, "Start the game with HMP_HOST or HMP_JOIN (README).");
+    snprintf(hint, hn, "Host a game or join one with its code.");
     *col = C_RED;
     return;
   }
@@ -2137,6 +3011,23 @@ static void draw_panel(SDL_Renderer *r) {
   ui_text(x, y, 8, C_INK, "%s", g_me.name);
   if (g_me.money >= 0) ui_text(x + w - ui_text_w(8, "$000000"), y, 8, C_GREEN, "$%d", g_me.money);
   y += lh;
+  // how others join, and leaving
+  int rs = net_relay_state();
+  if (g_mode == MODE_HOST && rs == NET_RELAY_READY) {
+    float tw = ui_text(x, y + 2, 8, C_DIM, "Room code");
+    float cw = ui_text(x + tw + 6, y, 11, C_BLUE, "%s", net_relay_code());
+    ui_text(x + tw + cw + 12, y + 2, 8, C_DIM, "give it to friends");
+  } else if (g_mode == MODE_HOST && rs == NET_RELAY_WAITING) {
+    ui_text(x, y + 2, 8, C_DIM, "Getting a room code from the relay...");
+  } else if (g_mode == MODE_HOST) {
+    char ip[64];
+    net_lan_ip(ip, sizeof ip);
+    ui_text(x, y + 2, 8, C_DIM, "Nearby players join %s:%d", ip[0] ? ip : "?", net_port());
+  } else {
+    ui_text(x, y + 2, 8, C_DIM, "In %s", g_host_str);
+  }
+  if (ui_button(x + w - 40, y, 40, 12, "Leave", false, true)) leave_session("left the session");
+  y += 15;
   y = separator(x, y, w);
 
   // what now
@@ -2222,16 +3113,21 @@ static void draw_panel(SDL_Renderer *r) {
     char nm[24];
     if (p && e[i].h < MY_MAX_HORSES && p->hname[e[i].h][0]) snprintf(nm, sizeof nm, "%s", p->hname[e[i].h]);
     else snprintf(nm, sizeof nm, "Horse %d", e[i].h + 1);
-    ui_text(x + 12, y, 8, e[i].id == g_me.id ? C_BLUE : C_INK, "%.11s", nm);
-    ui_text(x + 88, y, 8, C_DIM, "%.9s", p ? p->name : "?");
+    ui_text(x + 12, y, 8, e[i].id == g_me.id ? C_BLUE : C_INK, "%.10s", nm);
+    ui_text(x + 86, y, 8, C_DIM, "%.7s", p ? p->name : "?");
     char st[24];
     if (lobby) snprintf(st, sizeof st, "%s", p && p->ready ? "ready" : p && p->placing ? "coming" : "busy");
     else if (s->phase == PH_RESULTS) snprintf(st, sizeof st, "%s", s->lane_frames[i] >= 0 ? place_name(s->lane_place[i]) : "DNF");
     else snprintf(st, sizeof st, "lane %d", i + 1);
-    ui_text(x + 150, y, 8, C_DIM, "%s", st);
+    ui_text(x + 140, y, 8, C_DIM, "%s", st);
     int stake = s->phase == PH_RESULTS && g_lane_stake_race == s->race_id && i < RACE_LANES
                     ? g_lane_stake[i] : stake_on(e[i].id, e[i].h, locked);
-    ui_text(x + 206, y, 8, stake ? C_INK : C_DIM, "$%d", stake);
+    ui_text(x + 186, y, 8, stake ? C_INK : C_DIM, "$%d", stake);
+    if (s->phase != PH_RESULTS) {
+      char od[12];
+      odds_text(od, sizeof od, stake, pool);
+      ui_text(x + 218, y, 8, stake ? C_GREEN : C_DIM, "%s", od);
+    }
     bool mine = g_me.bet_on == e[i].id && g_me.bet_horse == e[i].h;
     if (ui_button(x + w - 44, y - 2, 44, 12, mine ? "Backed" : "Back", mine, lobby || s->phase == PH_COUNTDOWN))
       toggle_back(e[i].id, e[i].h);
@@ -2284,6 +3180,16 @@ static void draw_panel(SDL_Renderer *r) {
     char nm[48];
     horse_name(nm, sizeof nm, g_me.bet_on, g_me.bet_horse, true);
     ui_text(x, y, 8, C_INK, "on %s%s", nm, g_me.bet_race ? "" : ", taken at the start");
+    if (s->phase != PH_RESULTS) {
+      // what it would pay now: my stake's share of the pool, if this horse wins
+      bool counted = false; // is my stake in the host's state yet?
+      for (int i = 0; i < s->n; i++)
+        if (s->p[i].id == g_me.id) counted = s->p[i].bet_on == g_me.bet_on && s->p[i].bet_horse == g_me.bet_horse && s->p[i].bet == g_me.bet;
+      int on = stake_on(g_me.bet_on, g_me.bet_horse, locked) + (counted ? 0 : g_me.bet);
+      int all = (locked ? pool_now(true) : pool_now(false)) + (counted ? 0 : g_me.bet);
+      y += lh;
+      if (on > 0) ui_text(x, y, 8, C_GREEN, "If it wins now: about $%lld back", (long long)all * g_me.bet / on);
+    }
   } else if (g_me.bet > 0) {
     ui_text(x, y, 8, C_RED, "Press Back on a horse to bet on it.");
   } else {
@@ -2311,9 +3217,29 @@ static void draw_panel(SDL_Renderer *r) {
     }
   }
 
+  // chat
+  y = separator(x, y, w);
+  ui_text(x, y + 3, 8, C_DIM, "Say (T)");
+  field_draw(x + 52, y, w - 52, &g_chat_field, "a line to everyone");
+  y += 17;
+  {
+    float bx = x;
+    for (size_t i = 0; i < sizeof k_shouts / sizeof k_shouts[0]; i++) {
+      float bw = ui_text_w(8, k_shouts[i]) + 8;
+      if (bx + bw > x + w) { // next row
+        bx = x;
+        y += 15;
+      }
+      if (ui_button(bx, y, bw, 12, k_shouts[i], false, in_session())) chat_send(k_shouts[i]);
+      bx += bw + 3;
+    }
+    y += 16;
+  }
+
   // options
   y = separator(x, y, w);
   if (ui_button(x, y, 80, 12, g_options ? "Options -" : "Options +", g_options, true)) g_options = !g_options;
+  if (ui_button(x + 86, y, 64, 12, "Records", g_board, true)) g_board = !g_board;
   y += 16;
   if (g_options) {
     int care = race_care();
@@ -2325,6 +3251,10 @@ static void draw_panel(SDL_Renderer *r) {
       if (ui_button(bx, y, bw[i], 12, lab[i], care & (1 << i), true)) race_set_care(care ^ (1 << i));
       bx += bw[i] + 4;
     }
+    y += 16;
+    ui_text(x, y + 2, 8, C_DIM, "Race track entry");
+    if (ui_button(x + 120, y, 120, 12, g_auto_enter ? "mod enters my horse" : "I enter it myself", g_auto_enter, true))
+      g_auto_enter = !g_auto_enter;
     y += 16;
     if (g_me.racer) { // no horse of my own: race the game's horse in a lane (tests)
       ui_text(x, y + 2, 8, C_DIM, "Test: race lane");
@@ -2354,6 +3284,72 @@ static void draw_panel(SDL_Renderer *r) {
   g_click = false;
 }
 
+// Not in a session: my name, and hosting or joining a game.
+static Field g_name_field = {.max = NAME_LEN - 1}, g_join_field = {.max = 40};
+static bool g_off_panel; // the panel is closed until the player opens it (Tab)
+
+static void draw_badge(SDL_Renderer *r);
+static void draw_offline(SDL_Renderer *r) {
+  if (!g_off_panel) {
+    draw_badge(r);
+    return;
+  }
+  ui_mouse(g_mouse_x, g_mouse_y);
+  ui_begin(r, g_out_w, g_out_h, g_click, g_click_x, g_click_y);
+  float x0 = 6, y0 = ui_height() * 0.155f, pw = 310, pad = 8;
+  float x = x0 + pad, y = y0 + pad, w = pw - 2 * pad;
+  static float last_h = 120;
+  ui_rect(x0, y0, pw, last_h, C_PAPER);
+  ui_frame(x0, y0, pw, last_h, 1, rgb(160, 150, 130));
+  ui_text(x, y, 10, C_BLUE, "HORSEY MP");
+  ui_rect(x + 98, y + 2, 6, 6, C_RED);
+  ui_text(x + 108, y + 1, 8, C_DIM, "offline");
+  if (ui_button(x + w - 58, y - 1, 58, 12, "Hide (Tab)", false, true)) g_off_panel = false;
+  y += 18;
+  ui_text(x, y + 3, 8, C_DIM, "Your name");
+  if (g_focus != &g_name_field && !g_name_field.entered) snprintf(g_name_field.s, sizeof g_name_field.s, "%s", g_me.name);
+  field_draw(x + 70, y, 140, &g_name_field, "your name");
+  if (g_name_field.entered || (g_focus != &g_name_field && strcmp(g_name_field.s, g_me.name))) {
+    g_name_field.entered = false;
+    if (g_name_field.s[0] && strcmp(g_name_field.s, g_me.name)) {
+      set_name(g_name_field.s);
+      cfg_save();
+    }
+  }
+  y += 18;
+  y = separator(x, y, w);
+  ui_text(x, y, 11, C_INK, "Play with friends");
+  y += 16;
+  bool relay = g_relay_str[0] != 0;
+  if (ui_button(x, y, 100, 16, "Host a game", true, true)) start_host(relay ? 0 : DEFAULT_PORT);
+  ui_text(x + 108, y + 4, 8, C_DIM, relay ? "Gives you a code for friends." : "For players nearby.");
+  y += 22;
+  ui_text(x, y + 3, 8, C_DIM, "Join");
+  field_draw(x + 40, y, 170, &g_join_field, relay ? "code or address" : "address, like 192.168.1.5");
+  bool join = ui_button(x + 216, y, 50, 14, "Join", false, g_join_field.s[0] != 0);
+  if (g_join_field.entered) {
+    g_join_field.entered = false;
+    join = g_join_field.s[0] != 0;
+  }
+  if (join) start_join(g_join_field.s);
+  y += 18;
+  if (!relay) {
+    ui_text(x, y, 8, C_DIM, "Over the internet: set a relay (see the README).");
+    y += 12;
+  }
+  if (g_note[0] && now_ms() - g_note_ms < 8000) {
+    ui_text(x, y, 8, C_RED, "%.50s", g_note);
+    y += 12;
+  }
+  last_h = y - y0 + 4;
+  g_panel_x0 = x0 * ui_scale();
+  g_panel_y0 = y0 * ui_scale();
+  g_panel_x1 = (x0 + pw) * ui_scale();
+  g_panel_y1 = (y0 + last_h) * ui_scale();
+  ui_end();
+  g_click = false;
+}
+
 static void draw_badge(SDL_Renderer *r) {
   ui_mouse(g_mouse_x, g_mouse_y);
   ui_begin(r, g_out_w, g_out_h, g_click, g_click_x, g_click_y);
@@ -2363,7 +3359,10 @@ static void draw_badge(SDL_Renderer *r) {
   status_line(t, sizeof t, hint, sizeof hint, &sc);
   float tw = ui_text_w(8, t);
   ui_rect(6, y, 72 + tw, 14, C_PAPER);
-  if (ui_button(8, y + 1, 60, 12, "MP (Tab)", false, true)) g_panel = true;
+  if (ui_button(8, y + 1, 60, 12, "MP (Tab)", false, true)) {
+    if (g_mode == MODE_OFF) g_off_panel = true;
+    else g_panel = true;
+  }
   ui_text(74, y + 3, 8, sc, "%s", t);
   g_panel_x0 = 6 * ui_scale();
   g_panel_y0 = y * ui_scale();
@@ -2381,7 +3380,21 @@ void mp_frame(SDL_Renderer *r, int out_w, int out_h, int win_w, int win_h) {
   if (out_h > 0) g_out_h = out_h;
   if (win_w > 0) g_win_w = win_w;
   if (win_h > 0) g_win_h = win_h;
-  if (g_mode == MODE_OFF) return;
+  if (g_mode != MODE_OFF) {
+    net_tick();
+    if (net_relay_state() == NET_RELAY_FAILED) {
+      int e = net_relay_error();
+      leave_session(e == NET_RELAY_NO_ROOM ? "no game with that code (check it with the host)"
+                    : e == NET_RELAY_FULL  ? "that game is full"
+                    : e == NET_RELAY_BUSY  ? "the relay is full, try later"
+                                           : "the relay does not answer");
+      g_off_panel = true;
+    }
+  }
+  if (g_mode == MODE_OFF) {
+    draw_offline(r);
+    return;
+  }
   int64_t now = now_ms();
   update_me();
   receive(now);
@@ -2439,21 +3452,43 @@ void mp_frame(SDL_Renderer *r, int out_w, int out_h, int win_w, int win_h) {
   cargo_tick();
   trade_update();
   parcels_tick();
-  bool click = g_click; // the panel takes the click; the trade box comes after it
+  // One click, one box: the topmost under it (by last frame's boxes) gets it. Top
+  // down: the trade box, the Records box, the panel, the race view.
+  bool click = g_click;
+  float qx = g_click_x, qy = g_click_y;
+#define CLICK_IN(n) (qx >= n##_x0 && qx < n##_x1 && qy >= n##_y0 && qy < n##_y1)
+  bool click_trade = click && CLICK_IN(g_trade);
+  bool click_board = click && !click_trade && CLICK_IN(g_board);
+  bool click_below = click && !click_trade && !click_board;
+  bool click_panel = click_below && CLICK_IN(g_panel);
+#undef CLICK_IN
+  g_click = click_below && !click_panel;
   if (view) draw_race_view(r);
+  g_click = click_below;
   if (g_panel && (!view || s->phase == PH_RESULTS || s->phase == PH_COUNTDOWN || s->phase == PH_LOBBY))
     draw_panel(r);
   else if (!view) draw_badge(r);
   else g_panel_x0 = g_panel_y0 = g_panel_x1 = g_panel_y1 = 0;
-  draw_trade(r, click);
+  if (!view) draw_board(r, click_board);
+  else g_board_x0 = g_board_y0 = g_board_x1 = g_board_y1 = 0;
+  draw_trade(r, click_trade);
+  chat_update();
+  draw_chat(r, click_below);
   g_click = false; // a click is for this frame's buttons only
 }
 
 bool mp_event(const SDL_Event *e) {
-  if (g_mode == MODE_OFF) return false;
+  if (g_focus && (e->type == SDL_EVENT_KEY_DOWN || e->type == SDL_EVENT_KEY_UP)) {
+    field_key(&e->key); // typing: the game does not see these keys
+    return true;
+  }
+  if (g_focus && e->type == SDL_EVENT_TEXT_INPUT) return true;
   if (e->type == SDL_EVENT_KEY_DOWN || e->type == SDL_EVENT_KEY_UP) {
     if (e->key.scancode == 43) { // Tab
-      if (e->type == SDL_EVENT_KEY_DOWN && !e->key.repeat) g_panel = !g_panel;
+      if (e->type == SDL_EVENT_KEY_DOWN && !e->key.repeat) {
+        if (g_mode == MODE_OFF) g_off_panel = !g_off_panel;
+        else g_panel = !g_panel;
+      }
       return true;
     }
     if (e->key.scancode == 41 && g_view_on) { // Escape: leave the line-up or the race
@@ -2461,6 +3496,10 @@ bool mp_event(const SDL_Event *e) {
         if (g_st.phase == PH_LOBBY) g_lineup = false;
         else g_hide_race = g_st.race_id;
       }
+      return true;
+    }
+    if (e->key.key == 't' && in_session()) { // T: say something
+      if (e->type == SDL_EVENT_KEY_DOWN && !e->key.repeat) g_focus = &g_chat_field;
       return true;
     }
     return g_view_on; // the shared race is on screen: keep keys from the game
@@ -2475,8 +3514,10 @@ bool mp_event(const SDL_Event *e) {
     float py = e->button.y * (float)g_out_h / (float)(g_win_h ? g_win_h : 1);
     g_mouse_x = px;
     g_mouse_y = py;
+    if (e->type == SDL_EVENT_MOUSE_BUTTON_DOWN) g_focus = NULL; // a click on a field takes it again
     bool inside = (px >= g_panel_x0 && px < g_panel_x1 && py >= g_panel_y0 && py < g_panel_y1) ||
-                  (px >= g_trade_x0 && px < g_trade_x1 && py >= g_trade_y0 && py < g_trade_y1);
+                  (px >= g_trade_x0 && px < g_trade_x1 && py >= g_trade_y0 && py < g_trade_y1) ||
+                  (px >= g_board_x0 && px < g_board_x1 && py >= g_board_y0 && py < g_board_y1);
     if ((inside || g_view_on) && e->type == SDL_EVENT_MOUSE_BUTTON_DOWN &&
         e->button.button == SDL_BUTTON_LEFT) {
       g_click = true;
@@ -2510,34 +3551,109 @@ static const char *bind_addr(void) {
   return b && *b ? b : "0.0.0.0";
 }
 
-static bool start_host(int port) {
-  if (!net_open(bind_addr(), port > 0 ? port : DEFAULT_PORT)) return false;
-  g_mode = MODE_HOST;
+// Settings kept between games: mp.cfg in the copy's folder, "key=value" lines.
+//   name=Rider              my name in sessions
+//   relay=host:port         the relay to meet through (else HMP_RELAY, else none)
+static void cfg_path(char *out, size_t n) { snprintf(out, n, "%s/mp.cfg", hmp_home()); }
+
+static void cfg_load(char *name, size_t nn) {
+  char path[1024], line[160];
+  cfg_path(path, sizeof path);
+  FILE *f = fopen(path, "r");
+  if (!f) return;
+  while (fgets(line, sizeof line, f)) {
+    line[strcspn(line, "\r\n")] = 0;
+    if (!strncmp(line, "name=", 5) && line[5]) snprintf(name, nn, "%s", line + 5);
+    else if (!strncmp(line, "relay=", 6)) snprintf(g_relay_str, sizeof g_relay_str, "%s", line + 6);
+  }
+  fclose(f);
+}
+
+static void cfg_save(void) {
+  char path[1024];
+  cfg_path(path, sizeof path);
+  FILE *f = fopen(path, "w");
+  if (!f) return;
+  fprintf(f, "name=%s\n", g_me.name);
+  if (g_relay_str[0]) fprintf(f, "relay=%s\n", g_relay_str);
+  fclose(f);
+}
+
+static void session_reset(void) {
   memset(&g_st, 0, sizeof g_st);
   memset(g_slot, 0, sizeof g_slot);
+  g_st_ms = 0;
   g_offset = 0;
+  g_best_rtt = 1 << 30;
+}
+
+// Host: through the relay when there is one (friends join with its code), else on
+// this Mac's UDP port (friends on the same network join with its address).
+static bool start_host(int port) {
+  bool relay = g_relay_str[0] && port <= 0;
+  if (relay ? !net_open(bind_addr(), 0) || !net_relay_open(g_relay_str, NULL) : !net_open(bind_addr(), port > 0 ? port : DEFAULT_PORT)) {
+    note(relay ? "cannot reach the relay" : "cannot open the network port");
+    return false;
+  }
+  g_mode = MODE_HOST;
+  session_reset();
   char msg[96];
-  snprintf(msg, sizeof msg, "hosting on UDP port %d", net_port());
+  if (relay) snprintf(msg, sizeof msg, "hosting: getting a room code...");
+  else snprintf(msg, sizeof msg, "hosting on UDP port %d", net_port());
   note(msg);
   return true;
 }
 
+// A four-letter room code (through the relay) or HOST:PORT.
+static bool is_code(const char *s) {
+  if (strlen(s) != 4) return false;
+  for (int i = 0; i < 4; i++)
+    if (!((s[i] >= 'a' && s[i] <= 'z') || (s[i] >= 'A' && s[i] <= 'Z'))) return false;
+  return true;
+}
+
 static bool start_join(const char *addr) {
-  if (!net_resolve(addr, &g_host_addr)) {
-    note("cannot resolve the host address");
+  bool code = is_code(addr);
+  if (code && !g_relay_str[0]) {
+    note("a room code needs a relay: set relay= in mp.cfg (README)");
     return false;
   }
-  if (!net_open(bind_addr(), 0)) return false;
+  if (code) {
+    if (!net_open(bind_addr(), 0) || !net_relay_open(g_relay_str, addr)) {
+      net_close();
+      note("cannot reach the relay");
+      return false;
+    }
+    memset(&g_host_addr, 0, sizeof g_host_addr); // the host is tag 0 in the room
+    snprintf(g_host_str, sizeof g_host_str, "room %.4s", net_relay_code());
+  } else {
+    if (!net_resolve(addr, &g_host_addr)) {
+      note("cannot find that address");
+      return false;
+    }
+    if (!net_open(bind_addr(), 0)) return false;
+    snprintf(g_host_str, sizeof g_host_str, "%s", addr);
+  }
   g_mode = MODE_CLIENT;
-  snprintf(g_host_str, sizeof g_host_str, "%s", addr);
-  memset(&g_st, 0, sizeof g_st);
-  g_st_ms = 0;
+  session_reset();
   g_joined_ms = now_ms();
-  g_best_rtt = 1 << 30;
   char msg[96];
-  snprintf(msg, sizeof msg, "joining %s", addr);
+  snprintf(msg, sizeof msg, "joining %s", g_host_str);
   note(msg);
   return true;
+}
+
+// Back to playing alone.
+static void leave_session(const char *why) {
+  if (g_mode == MODE_CLIENT) send_pk(&g_host_addr, PK_BYE, NULL, 0);
+  net_close();
+  g_mode = MODE_OFF;
+  session_reset();
+  g_me.trade_with = 0;
+  g_me.trade_ok = 0;
+  g_view_on = false;
+  race_set_hidden(false);
+  if (why) note(why);
 }
 
 // "" or "yes": race my own horse. "lane N" or "N": race whatever is in lane N.
@@ -2564,7 +3680,13 @@ void mp_init(void) {
   const char *name = getenv("HMP_NAME");
   char def[NAME_LEN];
   snprintf(def, sizeof def, "Player%04u", (unsigned)(g_me.id % 10000));
+  cfg_load(def, sizeof def);
+  records_load();
+  hist_load();
+  loans_load();
   set_name(name && *name ? name : def);
+  const char *relay = getenv("HMP_RELAY");
+  if (relay && *relay) snprintf(g_relay_str, sizeof g_relay_str, "%s", relay);
   const char *lane = getenv("HMP_RACE"); // yes: my own horse; N: lane N by hand
   if (lane && *lane) set_racer(lane);
   const char *horses = getenv("HMP_HORSES"); // old track: horses to put out
@@ -2574,7 +3696,8 @@ void mp_init(void) {
   }
   const char *host = getenv("HMP_HOST");
   const char *join = getenv("HMP_JOIN");
-  if (host && *host) start_host(atoi(host) > 1 ? atoi(host) : DEFAULT_PORT);
+  // HMP_HOST=PORT hosts on that port; HMP_HOST=relay (or 1) through the relay if set
+  if (host && *host) start_host(atoi(host) > 1 ? atoi(host) : g_relay_str[0] ? 0 : DEFAULT_PORT);
   else if (join && *join) start_join(join);
 }
 
@@ -2593,6 +3716,12 @@ bool mp_command(const char *cmd, const char *rest) {
     if (g_mode == MODE_OFF) start_join(arg);
   } else if (!strcmp(sub, "name")) {
     set_name(arg);
+    cfg_save();
+  } else if (!strcmp(sub, "relay")) { // mp relay HOST:PORT (or "none")
+    snprintf(g_relay_str, sizeof g_relay_str, "%s", strcmp(arg, "none") ? arg : "");
+    cfg_save();
+  } else if (!strcmp(sub, "leave")) {
+    leave_session("left the session");
   } else if (!strcmp(sub, "race")) { // mp race | mp race LANE
     set_racer(arg);
   } else if (!strcmp(sub, "horses")) { // mp horses N: old track, horses to put out
@@ -2631,6 +3760,32 @@ bool mp_command(const char *cmd, const char *rest) {
     g_panel = atoi(arg) != 0;
   } else if (!strcmp(sub, "lineup")) { // mp lineup 0|1: the line-up view
     g_lineup = atoi(arg) != 0;
+  } else if (!strcmp(sub, "type")) { // mp type TEXT|enter: keys as the mod sees real ones
+    const char *t = rest + strspn(rest, " ");
+    t += strcspn(t, " ");
+    t += strspn(t, " ");
+    SDL_Event ev;
+    memset(&ev, 0, sizeof ev);
+    ev.type = SDL_EVENT_KEY_DOWN;
+    if (!strcmp(t, "enter")) {
+      ev.key.scancode = 40;
+      mp_event(&ev);
+    } else {
+      static const char plain[] = "1234567890-=[];',./` ", shifted[] = "!@#$%^&*()_+{}:\"<>?~ ";
+      for (; *t; t++) {
+        char c = *t;
+        const char *sp = strchr(shifted, c);
+        bool up = (c >= 'A' && c <= 'Z') || (sp && c != ' ');
+        ev.key.key = (c >= 'A' && c <= 'Z') ? (uint32_t)(c + 32) : sp && c != ' ' ? (uint32_t)plain[sp - shifted] : (uint32_t)c;
+        ev.key.mod = up ? 1 : 0;
+        ev.key.scancode = 4;
+        mp_event(&ev);
+      }
+    }
+  } else if (!strcmp(sub, "say")) { // mp say TEXT
+    const char *t = rest + strspn(rest, " ");
+    t += strcspn(t, " ");
+    chat_send(t);
   } else if (!strcmp(sub, "tap")) { // mp tap X Y: a click at window X, Y as the mod sees a real one
     SDL_Event ev;
     memset(&ev, 0, sizeof ev);
@@ -2657,6 +3812,30 @@ bool mp_command(const char *cmd, const char *rest) {
   } else if (!strcmp(sub, "offer")) { // mp offer CASH LASSOS
     g_me.offer.cash = atoi(arg);
     g_me.offer.item[0] = (int16_t)a2;
+  } else if (!strcmp(sub, "lend")) { // mp lend N: offered animal N (1..) is lent, not given; mp lend 0: give all
+    int k = atoi(arg);
+    if (k <= 0) g_me.offer.lend = 0;
+    else if (k <= OFFER_ANIMALS) g_me.offer.lend ^= (uint8_t)(1u << (k - 1));
+    g_me.trade_ok = 0;
+  } else if (!strcmp(sub, "loans")) { // mp loans: log them; mp loans back N: give back / ask back / take back loan N
+    int k = 0;
+    for (int i = 0; i < LOAN_MAX; i++)
+      if (g_loan[i].used) {
+        k++;
+        hmp_log("mp: loan %d: %s %s %s (trade %u.%d)%s", k, g_loan[i].name, g_loan[i].mine ? "lent to" : "borrowed from",
+                g_loan[i].other, g_loan[i].trade, g_loan[i].idx, g_loan[i].sending ? ", on its way back" : "");
+        if (!strcmp(arg, "back") && k == a2) {
+          if (g_loan[i].mine) loan_call_back(&g_loan[i]);
+          else loan_give_back(&g_loan[i]);
+        }
+      }
+    if (!k) hmp_log("mp: no loans");
+  } else if (!strcmp(sub, "autoenter")) { // mp autoenter 0|1: the mod enters my horse at the race track
+    g_auto_enter = atoi(arg) != 0;
+  } else if (!strcmp(sub, "tool")) { // test: mp tool I N adds N of tool I (0 lasso .. 4 balloon); N = 0 takes it away
+    int i = atoi(arg);
+    bool ok = i >= 0 && i < ITEMS && (a2 ? cargo_item_add(i, a2) : cargo_item_forget(i)); // N = 0: none at all
+    hmp_log("mp: tool %d %+d: %s, now %d", i, a2, ok ? "ok" : "failed", cargo_item_get(i));
   } else if (!strcmp(sub, "deaf")) { // test: mp deaf 1 ignores animals sent to me
     g_deaf = atoi(arg) != 0;
   } else if (!strcmp(sub, "item")) { // mp item I N: offer N of tool I (0 lasso .. 4 balloon)

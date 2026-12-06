@@ -142,6 +142,7 @@ Uint64 SDL_GetTicksNS(void);
 char *SDL_GetPrefPath(const char *org, const char *app);
 
 bool SDL_PollEvent(SDL_Event *event);
+void SDL_Quit(void);
 
 SDL_Renderer *SDL_CreateRenderer(SDL_Window *window, const char *name);
 const char *SDL_GetRendererName(SDL_Renderer *renderer);

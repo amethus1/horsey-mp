@@ -9,9 +9,13 @@ and a spectator) over many races: synced start, the shared race on every screen,
 finish times, results and the betting pool, with a player's own horse (found by
 itself) racing against a test copy's, and three players racing three horses each at
 the Old Abandoned Track (8 at a time). Players in a session also see each other's
-trucks on the map, with what each is doing, and can trade money, tools and any
-animal riding in their trailer (tested both ways between two copies). Not yet tested
-between two Macs.
+trucks on the map, with what each is doing, can trade money, tools and any
+animal riding in their trailer (or lend a horse, say a stud for breeding), and chat.
+Every copy keeps a record book of the races it saw (wins, places, best times, who
+won and lost at betting), and the panel shows live odds. Friends meet with a
+four-letter room code through a small relay server, so nobody opens router ports.
+Tested with several copies on one Mac, directly and through the relay; not yet
+tested between two Macs.
 
 ## Ground rules
 
@@ -20,8 +24,9 @@ between two Macs.
 - Your real save is never touched. Each running copy gets its own save folder under
   `build/run/NAME/save/`, seeded with a copy of your save on first launch.
 - `build/` contains the game's own files. Keep it on your machine and never share it.
-  Only `src/`, `tools/`, `parked/`, `build.sh` and this README are the mod (and
-  `.gitignore` keeps `build/` out of the repository).
+  Only `src/`, `tools/` (with the relay server in `tools/relay/`), `parked/`,
+  `build.sh`, `Play Horsey MP.command` and this README are the mod (and `.gitignore`
+  keeps `build/` out of the repository).
 
 ## Run it
 
@@ -37,6 +42,18 @@ tools/make_dev_copy.sh` (Steam > Horsey Game > Manage > Browse local files).
 
 Steam does not need to be running: the game only logs that Steam is unavailable.
 
+**Or double-click `Play Horsey MP.command`** in Finder: it checks for Apple's command
+line tools, makes the dev copy the first time, builds the mod when its sources
+changed, and starts your copy (named `play`; `PLAY_AS=NAME` for another). Host or
+join from the panel in the game (below). It uses the relay named in
+`tools/relay/default.txt`, if there is one.
+
+The mod works with the Apple-silicon game (the build in the table below). On an
+Intel Mac, or after a game update it does not know, it checks the game's code first
+and switches racing, the map, trading and money off rather than touch the wrong
+memory; `launch.sh` says so, and says when Steam has updated the game since the dev
+copy was made.
+
 Drive a running copy from a terminal (each command waits until the game has run it):
 
 ```bash
@@ -50,7 +67,30 @@ The full command list is at the top of `src/hook.c` and `src/scan.c`.
 ## Race with friends
 
 Everyone runs their own copy of the game with the mod. One player hosts and the
-others join by address. Each player sets their name:
+others join.
+
+**From the game:** press **Tab**. Outside a session the panel has your name, *Host a
+game*, and a box to type a room code (or an address) with *Join*. With a relay set
+(below), hosting gives a four-letter **room code** (*Room code KQXB, give it to
+friends*); friends type it and press Join. Without one, hosting shows your address
+for players on the same network. *Leave* in the panel ends the session. Your name and
+relay are kept in `build/run/NAME/mp.cfg`.
+
+**The relay** (`tools/relay/relay.c`) lets friends meet across the internet without
+opening router ports: every player talks to it, and it passes packets on inside a
+room. It never looks inside them. Run it on any computer with a public address (a
+small cloud server is plenty):
+
+```bash
+cc -O2 -o relay tools/relay/relay.c && ./relay 47900
+```
+
+Then each player points the mod at it once: `HMP_RELAY=your.server:47900` at launch,
+`mp relay your.server:47900`, or a line `relay=your.server:47900` in `mp.cfg`
+(`tools/relay/default.txt` sets it for the double-click launcher). The relay uses UDP
+port 47900; rooms close after 30 seconds without the host.
+
+**From a terminal**, by address. Each player sets their name:
 
 ```bash
 HMP_HOST=47800 HMP_NAME=Alice tools/launch.sh p1                # host
@@ -65,8 +105,13 @@ HMP_JOIN=192.168.1.20:47800 HMP_NAME=Carol tools/launch.sh p1              # joi
 ```
 
 The host's Mac must accept UDP on port 47800 (macOS may ask once). Over the internet
-the host also forwards UDP 47800 on their router. `HMP_BIND=127.0.0.1` keeps a test
-session on one Mac.
+without the relay, the host also forwards UDP 47800 on their router. `HMP_BIND=127.0.0.1`
+keeps a test session on one Mac. `HMP_HOST=relay` hosts through the relay and
+`HMP_JOIN=KQXB` joins a room code.
+
+Players are only heard from where they joined: the host ignores packets that claim to
+be a player from any other address, and players hear only their host. Everything
+read off the network is checked (lengths, counts, names, numbers) before use.
 
 In the game, **Tab** shows or hides the multiplayer panel (or its *Hide* button; the
 small *MP* tag left when it is hidden brings it back). The panel is written in the
@@ -80,19 +125,29 @@ game's own font and is laid out top to bottom:
 - **See the line-up**: a view of every racer's horses on their start lines, live,
   as they are put out (all players see each other's). Click a horse (or its row in
   the panel) to inspect it: a card with the horse drawn large, its name, owner and
-  lane, its age (and the age it is too old to race at), its record this session
-  (races, wins, best time), where it is now, and *Back it*. *Back to my game* (or
+  lane, its age (and the age it is too old to race at), its record in your record
+  book (races, wins, top 3, best time), where it is now, the money on it and what it
+  pays, and *Back it*. *Back to my game* (or
   Escape) closes the line-up. The card also works during a race, smaller, at the
   bottom right.
 - **Line-up / Race**: every horse with its colour, name, owner, state (ready,
-  coming out of the trailer, lane, place), the money on it and a *Back* button.
+  coming out of the trailer, lane, place), the money on it, its **live odds** (what
+  a winning bet gets back, *2.7x*, from the pool as it stands) and a *Back* button.
   Racers with no horse out yet, and who is watching, are listed under it.
 - **My bet**: - / + (5 at a time), +25, All. *Back* on a horse sets $5 if no amount
-  is chosen yet.
+  is chosen yet. Under it: *If it wins now: about $16 back*.
 - The host's **Start race** (with how many racers and horses are ready) and *End
   race*.
-- **Options**: *Keep horses: fed / rested / young* and a test lane (racing one of the
-  game's own horses).
+- **Say (T)**: a line of chat for everyone (or press T anywhere, type, Return), and
+  quick shouts: *Go go go!*, *Nice horse!*, *Rematch?*, *Ha ha!*, *Good race!*. Lines
+  show at the bottom left for a while, and over the speaker's truck on the map.
+- **Options**: *Keep horses: fed / rested / young*, *Race track entry: mod enters my
+  horse / I enter it myself*, and a test lane (racing one of the game's own horses).
+- **Records** opens the **record book**: the best horses this copy has seen race
+  (wins, top 3 places, best time, by owner and horse name, kept from one session to
+  the next in `records.txt`), the betting table (bets won, money up or down), your
+  loans with *Give back* / *Ask back* / *Take back*, and your last trades (all of
+  them in `trades.txt`).
 
 **On the map** you see the other players' trucks where they are, facing the way
 they drive, with a label: their name, and *driving*, *stopped*, *at the Old track,
@@ -112,6 +167,14 @@ you give:
   other kind the game lets you carry), up to 4 per trade. Hover a button to see its
   kind and age.
 
+Each animal you pick can be **given** or **lent** (*give / lend* under the buttons).
+A lent animal goes to the other player like a given one, but it is a loan: they can
+breed from it, race it and so on, and then *Give back* in their record book sends it
+home. You can *Ask back* (their mod sends it back as soon as it is in their trailer).
+If they are not around to give it back, *Take back* rebuilds it in your trailer from
+the copy your mod kept when it left (theirs stays in their game). Loans are kept in
+`loans.dat` on both sides, so they last over restarts.
+
 You see the other side's offer live, animals with their kind and age. When you both
 press *Accept* on the same two offers the trade happens; any change to either offer
 takes both *Accept*s back. Money and tools change at once. Each animal you give is
@@ -123,10 +186,16 @@ out at a track are not in the trailer: drive off (they climb back in) to trade t
 
 How racing works:
 
-- **Racers** enter their own horse in the game as usual: catch one, drive to the
-  Paddock beside the race track, drag it into the corral (the game's $25 entry
-  fee) and go to the Track. The mod finds your horse's lane by itself (the game
-  marks it with a blue *Win* flag), counts you as a racer unless you chose
+- **Racers** at the race track: the mod enters your horse for you. When you choose
+  *Race* and arrive at the track (*Go to: Race track*) with no horse entered, it
+  goes to the Paddock, drags a horse from your trailer into the corral (the game's
+  $25 entry fee, as you would), and goes back to the Track; after a race it does so
+  again. If the game turns a horse away (hungry or tired) it tries the next one, and
+  says so when none will do (*Keep horses: rested* helps). It only acts in the
+  Paddock when it brought you there, and *Options: I enter it myself* turns it off.
+  You can still enter a horse by hand: catch one, drive to the Paddock, drag it into
+  the corral and go to the Track. The mod finds your horse's lane by itself (the
+  game marks it with a blue *Win* flag), counts you as a racer unless you chose
   *Watch*, and shows you as *ready*.
 - **Or race at the Old Abandoned Track** (the game's practice track): on the map,
   open the panel and press *Go to: Old track*. The mod moves your truck, with the
@@ -164,14 +233,16 @@ How racing works:
 - **Bets** are taken from game money when the race starts and go into one pool. The
   pool is shared by those who backed the winner, in proportion to their stakes. A
   losing bet is lost: when nobody backed the winner, the winning horse's owner takes
-  the whole pool. If no horse finished, the horse that got furthest wins.
+  the whole pool. If no horse finished, the horse that got furthest wins. Shares are
+  whole dollars; the dollars left by rounding go to the largest fractions, so the
+  whole pool is always paid out.
 - **Back to my game** (top right of the race screen, or Escape) leaves the race or
   its results for your own game, at any time; *Watch the race* / *See the results* in
   the panel goes back to it.
 - After the results the mod clicks your race on, so your game goes back to the
-  betting booth (at the old track: *Restart*, and your horses go out again). Your horse is then no longer entered: enter it again in the
-  Paddock for the next race. If your horse wins in your own game, the game pays
-  its own prize as usual.
+  betting booth (at the old track: *Restart*, and your horses go out again). Your
+  horse is then no longer entered; the mod enters one again for the next race (or
+  you do). If your horse wins in your own game, the game pays its own prize as usual.
 
 **Horse care** (optional, for anyone, also without multiplayer): in the panel,
 *Keep horses: fed / rested / young*. While a switch is on, the mod keeps every horse
@@ -185,11 +256,15 @@ The same actions as commands (`tools/cmd.sh` or `HMP_SCRIPT`): `mp host [PORT]`,
 `mp join HOST:PORT`, `mp name NAME`, `mp race` (my own horse), `mp race LANE` (the
 game's horse in that lane), `mp horses N` (old track: horses to put out), `mp watch`,
 `mp bet NAME AMOUNT` (or `NAME#2` for a racer's second horse), `mp bet none`, `mp start`,
-`mp end`, `mp go track|old`, `mp panel 0|1`, `mp lineup 0|1`, `mp view 0|1` (the race view on or off), `mp pick N` (inspect
+`mp end`, `mp go track|old`, `mp autoenter 0|1`, `mp leave`, `mp relay HOST:PORT|none`,
+`mp say TEXT`, `mp type TEXT|enter` (keys into the focused text box), `mp panel 0|1`, `mp lineup 0|1`, `mp view 0|1` (the race view on or off), `mp pick N` (inspect
 horse N on screen, 0 none), `mp options 0|1`. Trading: `mp trade NAME` (ask),
 `mp trade none`, `mp yes`, `mp no`, `mp offer CASH LASSOS`, `mp item I N` (offer N of
 tool I: 0 lasso, 1 shovel, 2 gun shots, 3 fence, 4 balloon), `mp give N` (offer, or not,
-animal N of your trailer), `mp accept`, `mp cargo` (log what is in your truck). Tests:
+animal N of your trailer), `mp lend N` (offered animal N is lent, not given; `mp lend
+0` gives all), `mp accept`, `mp cargo` (log what is in your truck), `mp loans` (log
+them), `mp loans back N` (give back, ask back or take back loan N). Tests:
+`mp tool I N` adds N of tool I to your truck (`N` 0 takes it away);
 `mp clone N` makes a copy of animal N in your own trailer through the same pack and
 rebuild a trade uses; `mp drop N` takes it out; `mp deaf 1` ignores animals sent to you.
 
@@ -202,22 +277,24 @@ track; use `SEED=NAME` for another copy parked there.
 
 ### Limits
 
-- At the main track each racer enters their horse in the Paddock by hand before
-  every race (the mod's drag does not work there yet; at the old track it does).
+- The Paddock entry drags at fixed spots (the corral, the signs), measured on a
+  1440x810 window; other sizes scale with it, but this is checked in one save only.
 - *Go to* places the truck at positions measured in one save: the tracks are at
   the same place on every map as far as we know, but this is not yet checked.
 - When racing one of the game's horses, the *Win?* bet the mod makes on that lane
   is paid or lost in your game as usual.
-- Each racer sends 1 to 2 KB per pose, 30 times a second, and the host passes every
-  pose on to every other player. Over the internet a pose travels as two IP fragments.
+- Each racer sends about 1 to 1.3 KB per pose, 30 times a second, and the host
+  passes every pose on to every other player. The session state goes out ten times a
+  second, about 580 bytes for two players and 230 more for each other player: over 4
+  players it is bigger than one packet, which some networks drop.
 - At most 8 players and 8 horses per race (a racer can race up to 4, at the old
-  track). The shared race's cloth numbers go up to 5 (the game's font has no
-  higher ones); horses in lanes 6 to 8 keep their own number.
+  track). The game's cloth font has the numbers 1 to 5; lanes 6 to 8 get theirs in
+  the game's UI font.
 - Racing several horses sends a pose for each.
 - Trading moves animals in the trailer only. A traded animal's old game object is
   kept, unused (a few hundred bytes), in case anything in the game still points at it.
-- New tools show in the tool bar after the next change of scene (leaving the map,
-  say); they are yours at once.
+- Loans are honour-based: a borrower's mod gives the animal back when asked, but a
+  borrower who quits for good keeps theirs (the lender takes back a copy).
 - If a delivery confirmation is lost for a whole minute while the animal did arrive,
   both games end up with it (the giver gets it back rather than losing it).
 - Truck trading works with the arm64 game only, and checks the game build first.
@@ -252,7 +329,8 @@ in their own lane. Each horse is told apart by the game's own object for it.
 | `src/font.c` | the game's UI font: draws the mod's text and reads the game's name labels |
 | `src/map.c` | the other players' trucks on the map |
 | `src/cargo.c` | what is inside the truck: the trailer's animals and the tools, packing and rebuilding animals |
-| `src/net.c` | UDP sockets |
+| `src/net.c` | UDP sockets, and the relay client |
+| `tools/relay/relay.c` | the relay server: rooms with codes, passes packets on |
 
 `src/scan.c` is a memory scanner that runs inside the game. It snapshots the game's
 memory and narrows candidates with filters (unchanged, increased, delta…) while the
@@ -312,6 +390,21 @@ truck is driven with injected keys.
   slides to the bottom when the race starts, and *Race!* shows straight away.
   After the race the game goes back to the booth with your horse no longer
   entered.
+- **The Paddock** is its own scene: its corral fence is drawn from Crispr+0x234bc,
+  and its horses by the same code as the old track's (0x603f4). The corral is world
+  x 16 to 116, y 32 to 104; the *Track* sign is at about (282, 49), and the race
+  screen's *Paddock* sign at (35, 165). A horse is picked up by pressing on it and
+  holding (about a second) before moving: a quick press-and-move does nothing, a
+  click opens its name tag.
+- **The tool bar** is rebuilt from the item slots by Crispr+0x3ecc0 (a leaf function,
+  the game object in x0); the game calls it from nine places, and on a change of
+  scene. The mod calls it after changing tools.
+- **Quitting:** the game saves, shuts Steam and SDL down (`SDL_Quit`) and returns
+  from `main`; C++ then tears down its globals, and one of them (a list, 0x92a88)
+  sometimes crashes there. macOS then asks at the next start whether to reopen the
+  windows, which holds the game at its first frame. The mod ends the process right
+  after `SDL_Quit` (the game has saved by then), and `launch.sh` passes
+  `-ApplePersistenceIgnoreState YES`.
 - **A horse** is a game object (the horse code keeps it at its frame pointer − 8).
   At +0x180 is its kind ("Horse"), not the name its player gave it, followed by
   bytes of 1 to 3 that differ between horses (genes, likely; `genes.xml` in the
@@ -381,5 +474,7 @@ them, so a later milestone will find them by matching code patterns instead.
 2. **Presence** (working): the other players' trucks on your map, with what each is
    doing (`src/map.c`, from the earlier start in `parked/truck_presence.c`).
 3. **Trading** (working): cash, tools and anything riding in the trailer, both
-   players accepting (`src/cargo.c`, the trade section of `src/mp.c`).
+   players accepting (`src/cargo.c`, the trade section of `src/mp.c`); loans.
+3½. **Playing together** (working): room codes through the relay, joining from the
+   panel, chat, the record book and odds, the Paddock entry, the double-click launcher.
 4. Optional: ranch visits.

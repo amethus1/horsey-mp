@@ -103,16 +103,31 @@ static void draw_pose(const HorsePose *h, float ax, float ground, float s, int n
     for (int k = 0; k < c->nv; k++)
       if (h->uv[c->first + k][1] < vmin) vmin = h->uv[c->first + k][1];
     int digit = (int)lrintf((vmin * 128.0f - 59.0f) / 12.0f) + 1;
-    int want = number >= 1 && number <= 5 ? number : digit; // the font's digits end at 5
-    float dv = (float)(want - digit) * 12.0f / 128.0f;
     float dxy[24], duv[24];
     SDL_FColor dc[12];
+    float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
     for (int k = 0; k < c->nv; k++) {
       dxy[k * 2] = ax + h->xy[c->first + k][0] * s;
       dxy[k * 2 + 1] = ground + h->xy[c->first + k][1] * s;
+      x0 = fminf(x0, dxy[k * 2]);
+      x1 = fmaxf(x1, dxy[k * 2]);
+      y0 = fminf(y0, dxy[k * 2 + 1]);
+      y1 = fmaxf(y1, dxy[k * 2 + 1]);
+      dc[k] = fcol(c->col);
+    }
+    if (number > 5 && number <= 9 && font_ready()) {
+      // the cloth font's digits end at 5: 6 to 9 in the UI font, in the digit's place
+      char d[2] = {(char)('0' + number), 0};
+      float k = (y1 - y0) / FONT_CAP * 0.8f;
+      uint8_t col[4] = {c->col.r, c->col.g, c->col.b, c->col.a};
+      font_draw(g_r, (x0 + x1) / 2 - font_width(k, d) / 2, y0 + (y1 - y0) * 0.1f, k, col, d);
+      continue;
+    }
+    int want = number >= 1 && number <= 5 ? number : digit;
+    float dv = (float)(want - digit) * 12.0f / 128.0f;
+    for (int k = 0; k < c->nv; k++) {
       duv[k * 2] = h->uv[c->first + k][0];
       duv[k * 2 + 1] = h->uv[c->first + k][1] + dv;
-      dc[k] = fcol(c->col);
     }
     SDL_RenderGeometryRaw(g_r, font, dxy, 8, dc, sizeof(SDL_FColor), duv, 8, c->nv, NULL, 0, 0);
   }

@@ -75,10 +75,14 @@ typedef struct {
   int course;       // COURSE_MAIN (the race track) or COURSE_OLD (the Old Abandoned Track)
   float course_w;   // world units from the start line to the finish post (400 = 8 furlongs)
   float race_wx, race_wy; // where Race! is (world)
-  bool trailer_horse;     // old track: a horse of the player's is in the trailer, not out
+  bool trailer_horse;     // old track or Paddock: a horse of the player's is in the trailer
   float trailer_wx, trailer_wy; // ... and where it is (world)
   float restart_wx, restart_wy; // old track: where Restart is while a race runs (world)
   bool on_map;      // the map (driving the truck) is on screen
+  bool in_paddock;  // the Paddock (beside the race track) is on screen
+  bool paddock_entered; // ... with a horse in its corral (entered for the next race)
+  int trailer_n;        // ... and the horses standing in the trailer (up to 4), world
+  float trailer_x[4], trailer_y[4];
   // each lane's horse, as far as known: its name (read off its label), its age in days
   // and the age it is too old to race at (-1 unknown)
   char lane_name[LOCAL_MAX_LANES][16];
@@ -90,6 +94,16 @@ enum { COURSE_MAIN = 0, COURSE_OLD = 1 };
 // units. The game leaves each horse where it is dropped, so others go further down.
 #define OLD_DROP_X 112.0f
 #define OLD_DROP_Y 62.0f
+// The Paddock's corral (world units): a horse dropped inside is entered for $25. The
+// signs: Paddock (on the race screen, bottom left) and Track (in the Paddock, top right).
+#define PADDOCK_X0 16.0f
+#define PADDOCK_X1 116.0f
+#define PADDOCK_Y0 32.0f
+#define PADDOCK_Y1 104.0f
+#define PADDOCK_SIGN_X 35.5f
+#define PADDOCK_SIGN_Y 165.5f
+#define TRACK_SIGN_X 282.0f
+#define TRACK_SIGN_Y 49.0f
 
 // Called from the draw hooks. Returns true when the game's draw should be skipped.
 bool race_on_geometry(SDL_Texture *t, const float *xy, int xy_stride, const SDL_FColor *color,

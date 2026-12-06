@@ -124,8 +124,11 @@ static void add_region(mach_vm_address_t addr, mach_vm_size_t size, unsigned tag
   StartCtx *ctx = vctx;
   if (ctx->bytes + size > (3ull << 30)) return; // 3 GB cap
   if (g_region_n == ctx->cap) {
-    ctx->cap = ctx->cap ? ctx->cap * 2 : 1024;
-    g_regions = realloc(g_regions, (size_t)ctx->cap * sizeof(Region));
+    int cap = ctx->cap ? ctx->cap * 2 : 1024;
+    Region *more = realloc(g_regions, (size_t)cap * sizeof(Region));
+    if (!more) return; // out of memory: scan what we have
+    g_regions = more;
+    ctx->cap = cap;
   }
   Region *r = &g_regions[g_region_n];
   memset(r, 0, sizeof *r);
@@ -370,7 +373,10 @@ static void find_cmd(const char *text, int min_run) {
   char path[1200];
   snprintf(path, sizeof path, "%s/find.txt", hmp_home());
   FindCtx c = {text, text ? strlen(text) : 0, min_run, fopen(path, "w"), 0};
-  if (!c.f || (text && !c.len)) return;
+  if (!c.f || (text && !c.len)) {
+    if (c.f) fclose(c.f);
+    return;
+  }
   for_each_region(find_in_region, &c);
   fclose(c.f);
   hmp_log("find: %d results in %s", c.found, path);
@@ -398,12 +404,25 @@ static void peek(uint64_t addr, int bytes) {
 }
 
 static bool image_base(const char *name, size_t len, uint64_t *out) {
+  // the last image asked for (in practice always the game) is kept: images do not
+  // move once loaded, and there are hundreds to look through
+  static char s_name[64];
+  static uint64_t s_base;
+  if (s_base && len < sizeof s_name && strlen(s_name) == len && !strncmp(s_name, name, len)) {
+    *out = s_base;
+    return true;
+  }
   for (uint32_t i = 0; i < _dyld_image_count(); i++) {
     const char *path = _dyld_get_image_name(i);
     const char *base = path ? strrchr(path, '/') : NULL;
     base = base ? base + 1 : path;
     if (base && strlen(base) == len && !strncmp(base, name, len)) {
       *out = (uint64_t)_dyld_get_image_header(i);
+      if (len < sizeof s_name) {
+        memcpy(s_name, name, len);
+        s_name[len] = 0;
+        s_base = *out;
+      }
       return true;
     }
   }

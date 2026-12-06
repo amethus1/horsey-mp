@@ -24,6 +24,17 @@ REAL="$HOME/Library/Application Support/CaptainGames/Horse"
 [[ -x "$APP/Contents/MacOS/Crispr" ]] || { echo "Run tools/make_dev_copy.sh first." >&2; exit 1; }
 [[ -e "$LIB" ]] || { echo "Run ./build.sh first." >&2; exit 1; }
 
+# The mod knows one build of the game, on Apple silicon. Say so when it cannot work.
+if [[ "$(uname -m)" != arm64 ]]; then
+  echo "Note: this is an Intel Mac. The mod's addresses are for the Apple-silicon game, so" >&2
+  echo "racing, the map, trading and money are switched off here (the game itself runs)." >&2
+fi
+GAME="${HORSEY_GAME_APP:-$HOME/Library/Application Support/Steam/steamapps/common/Horsey Game/Crispr.app}"
+if [[ -e "$GAME/Contents/MacOS/Crispr" && "$GAME/Contents/MacOS/Crispr" -nt "$APP/Contents/MacOS/Crispr" ]]; then
+  echo "Note: Steam has updated the game since the dev copy was made. Run" >&2
+  echo "tools/make_dev_copy.sh again; the mod may then report the build as unknown." >&2
+fi
+
 mkdir -p "$SAVE"
 if [[ -n "${SEED:-}" ]]; then
   [[ "$SEED" =~ ^[A-Za-z0-9_-]+$ ]] || { echo "Bad SEED: $SEED" >&2; exit 1; }
@@ -50,9 +61,11 @@ cd "$RUN"
 export DYLD_INSERT_LIBRARIES="$LIB"
 export HMP_HOME="$RUN" HMP_PROFILE="$SAVE/"
 export SteamAppId=3602570 SteamGameId=3602570
+# -ApplePersistenceIgnoreState: never stop at "reopen windows?" (this process only)
+ARGS=(-ApplePersistenceIgnoreState YES)
 if [[ "${FOREGROUND:-0}" == 1 ]]; then
-  exec "$APP/Contents/MacOS/Crispr"
+  exec "$APP/Contents/MacOS/Crispr" "${ARGS[@]}"
 fi
-"$APP/Contents/MacOS/Crispr" > "$RUN/stdout.log" 2>&1 &
+"$APP/Contents/MacOS/Crispr" "${ARGS[@]}" > "$RUN/stdout.log" 2>&1 &
 echo $! > "$RUN/pid"
 echo "Started $NAME (pid $!). Log: $RUN/hook.log"

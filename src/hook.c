@@ -183,14 +183,17 @@ uint64_t hmp_tex_hash(const SDL_Texture *t) {
 
 // A sprite sheet by its pixel hash (the same on every Mac), or NULL.
 SDL_Texture *hmp_tex_by_hash(uint64_t hash) {
-  static uint64_t last_hash;
-  static SDL_Texture *last;
-  if (hash == last_hash && last) return last;
+  // a few recent finds (the UI font, the sprite sheet, the digits... take turns), kept
+  // as slots and checked again, so a texture the game has since destroyed is not used
+  static int slot[8] = {-1, -1, -1, -1, -1, -1, -1, -1}, next;
+  for (int k = 0; k < 8; k++) {
+    int i = slot[k];
+    if (i >= 0 && g_tex[i].ptr && g_tex[i].hash == hash) return (SDL_Texture *)g_tex[i].ptr;
+  }
   for (int i = 0; i < TEX_CAP; i++) {
     if (g_tex[i].ptr && g_tex[i].hash == hash) {
-      last_hash = hash;
-      last = (SDL_Texture *)g_tex[i].ptr;
-      return last;
+      slot[next++ % 8] = i;
+      return (SDL_Texture *)g_tex[i].ptr;
     }
   }
   return NULL;
@@ -333,21 +336,24 @@ void hmp_click_world(float wx, float wy) {
 // Drag with the left button from one world point to another, the way a hand does it:
 // rest on the thing first (the game picks a horse up only once it is hovered), press,
 // hold a moment, move over 40 frames, release. Takes about 1.6 s.
-void hmp_drag_world(float x1, float y1, float x2, float y2) {
+// Hover, press, hold (a small wiggle) for `hold` frames, move over `steps` frames, let go.
+void hmp_drag_world_hold(float x1, float y1, float x2, float y2, int hold, int steps) {
   float k = (float)(g_win_w > 0 ? g_win_w : 1440) / 320.0f;
   Uint64 t = g_frame;
   queue_motion(t, x1 * k, y1 * k, g_mouse_buttons);
   t += 30;
   queue_button(t, SDL_BUTTON_LEFT, true);
-  for (int i = 1; i <= 20; i++) queue_motion(t + (Uint64)i, x1 * k + (float)(i & 1), y1 * k, 1u);
-  t += 21;
-  for (int i = 1; i <= 40; i++) {
-    float f = (float)i / 40.0f;
+  for (int i = 1; i <= hold; i++) queue_motion(t + (Uint64)i, x1 * k + (float)(i & 1), y1 * k, 1u);
+  t += (Uint64)hold + 1;
+  for (int i = 1; i <= steps; i++) {
+    float f = (float)i / (float)steps;
     queue_motion(t + (Uint64)i, (x1 + (x2 - x1) * f) * k, (y1 + (y2 - y1) * f) * k, 1u);
   }
-  queue_button(t + 42, SDL_BUTTON_LEFT, false);
-  hmp_log("drag at world %.1f,%.1f to %.1f,%.1f", x1, y1, x2, y2);
+  queue_button(t + (Uint64)steps + 2, SDL_BUTTON_LEFT, false);
+  hmp_log("drag at world %.1f,%.1f to %.1f,%.1f (hold %d)", x1, y1, x2, y2, hold);
 }
+
+void hmp_drag_world(float x1, float y1, float x2, float y2) { hmp_drag_world_hold(x1, y1, x2, y2, 20, 40); }
 
 // ---------------------------------------------------------------- script
 
@@ -735,10 +741,32 @@ uintptr_t hmp_game_base(void) {
 
 // Up to max return addresses inside the game, innermost first, as image offsets,
 // with the frame record each was read from (fp may be NULL).
+// While a draw hook runs, the walk is done once and kept (the map and the race code
+// both ask for it).
+static struct {
+  bool valid;
+  int n;
+  uint32_t ra[16];
+  uintptr_t fp[16];
+} g_walk;
+
 __attribute__((noinline)) int hmp_game_frames(uint32_t *out, uintptr_t *fp_out, int max) {
   if (!g_game_hi) return 0;
-  uintptr_t top = (uintptr_t)pthread_get_stackaddr_np(pthread_self());
-  uintptr_t bottom = top - pthread_get_stacksize_np(pthread_self());
+  if (g_walk.valid) {
+    int n = g_walk.n < max ? g_walk.n : max;
+    memcpy(out, g_walk.ra, sizeof out[0] * (size_t)n);
+    if (fp_out) memcpy(fp_out, g_walk.fp, sizeof fp_out[0] * (size_t)n);
+    return n;
+  }
+  // the stack's bounds: asked once per thread (draws come from the main thread)
+  static pthread_t s_thread;
+  static uintptr_t s_top, s_bottom;
+  if (!s_top || !pthread_equal(s_thread, pthread_self())) {
+    s_thread = pthread_self();
+    s_top = (uintptr_t)pthread_get_stackaddr_np(s_thread);
+    s_bottom = s_top - pthread_get_stacksize_np(s_thread);
+  }
+  uintptr_t top = s_top, bottom = s_bottom;
   uintptr_t *fp = (uintptr_t *)__builtin_frame_address(0);
   int n = 0;
   for (int depth = 0; depth < 16 && n < max; depth++) {
@@ -746,7 +774,7 @@ __attribute__((noinline)) int hmp_game_frames(uint32_t *out, uintptr_t *fp_out, 
     if (f <= bottom + 64 || f + 16 > top || (f & 7)) break;
     uintptr_t ra = fp[1];
 #if defined(__arm64__)
-    ra &= 0x0000000fffffffffULL; // strip pointer authentication bits
+    ra &= 0x00007fffffffffffULL; // strip pointer authentication bits (47-bit addresses)
 #endif
     if (ra >= g_game_lo && ra < g_game_hi) {
       if (fp_out) fp_out[n] = f;
@@ -786,9 +814,14 @@ static bool hmp_RenderGeometryRaw(SDL_Renderer *r, SDL_Texture *t, const float *
   }
   g_n_geo++;
   g_n_verts += num_vertices;
-  if (!indices) map_on_geometry(r, t, xy, xy_stride, color, color_stride, uv, uv_stride, num_vertices);
-  bool hide = !indices && race_on_geometry(t, xy, xy_stride, color, color_stride, uv, uv_stride,
-                                           num_vertices);
+  bool hide = false;
+  if (!indices) {
+    g_walk.n = hmp_game_frames(g_walk.ra, g_walk.fp, 16);
+    g_walk.valid = true;
+    map_on_geometry(r, t, xy, xy_stride, color, color_stride, uv, uv_stride, num_vertices);
+    hide = race_on_geometry(t, xy, xy_stride, color, color_stride, uv, uv_stride, num_vertices);
+    g_walk.valid = false;
+  }
   if (g_dump && xy && num_vertices > 0) {
     float x0 = 1e30f, y0 = 1e30f, x1 = -1e30f, y1 = -1e30f;
     for (int i = 0; i < num_vertices; i++) {
@@ -1030,9 +1063,28 @@ __attribute__((constructor)) static void hmp_load(void) {
   mp_init();
 }
 
-__attribute__((destructor)) static void hmp_unload(void) {
+static void hmp_unload_now(void) {
+  static bool done;
+  if (done) return;
+  done = true;
   hmp_log("game exiting after %llu frames", (unsigned long long)g_frame);
   mp_shutdown();
   if (g_dump) fclose(g_dump);
   if (g_log) fclose(g_log);
+  g_dump = NULL;
+  g_log = NULL;
 }
+
+__attribute__((destructor)) static void hmp_unload(void) { hmp_unload_now(); }
+
+// The game returns from main right after SDL_Quit (it has saved by then), and C++
+// then tears down its globals. One of them (a list, Crispr+92a88) sometimes crashes
+// there, and macOS then asks at the next start whether to reopen the game's windows,
+// which holds the game at its first frame. So: SDL's own shutdown, ours, and out.
+static void hmp_Quit(void) {
+  SDL_Quit();
+  hmp_unload_now();
+  fflush(NULL);
+  _exit(0);
+}
+DYLD_INTERPOSE(hmp_Quit, SDL_Quit)
