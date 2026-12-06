@@ -403,6 +403,54 @@ static void find_ptrs(scan_addr_t addr, scan_size_t size, unsigned tag, void *vc
   our_free(buf, size);
 }
 
+// scan vecs ADDR: the vectors (begin, end, capacity: three words) that hold the
+// pointer ADDR, given the places that hold it (found first, as scan ptrs does).
+typedef struct {
+  uint64_t target;
+  uint64_t locs[400];
+  int nlocs;
+  FILE *f;
+  int found;
+} VecCtx;
+
+static void find_locs(scan_addr_t addr, scan_size_t size, unsigned tag, void *vctx) {
+  (void)tag;
+  VecCtx *c = vctx;
+  uint8_t *buf = our_alloc(size);
+  if (!buf) return;
+  if (read_mem(addr, buf, size))
+    for (size_t o = 0; o + 8 <= size && c->nlocs < 400; o += 8) {
+      uint64_t v;
+      memcpy(&v, buf + o, 8);
+      if (v == c->target) c->locs[c->nlocs++] = addr + o;
+    }
+  our_free(buf, size);
+}
+
+static void find_vecs(scan_addr_t addr, scan_size_t size, unsigned tag, void *vctx) {
+  VecCtx *c = vctx;
+  uint8_t *buf = our_alloc(size);
+  if (!buf) return;
+  if (read_mem(addr, buf, size))
+    for (size_t o = 0; o + 24 <= size && c->found < 200; o += 8) {
+      uint64_t v[3];
+      memcpy(v, buf + o, 24);
+      if (v[0] >= v[1] || v[1] > v[2] || (v[1] - v[0]) % 8 || v[1] - v[0] > 0x8000) continue;
+      for (int i = 0; i < c->nlocs; i++)
+        if (c->locs[i] >= v[0] && c->locs[i] < v[1] && (c->locs[i] - v[0]) % 8 == 0) {
+          char where[256];
+          describe_addr(where, sizeof where, addr + o);
+          fprintf(c->f, "0x%llx: vector 0x%llx..0x%llx (%llu items, item %llu) %s tag=%u\n",
+                  (unsigned long long)(addr + o), (unsigned long long)v[0], (unsigned long long)v[1],
+                  (unsigned long long)((v[1] - v[0]) / 8), (unsigned long long)((c->locs[i] - v[0]) / 8),
+                  where, tag);
+          c->found++;
+          break;
+        }
+    }
+  our_free(buf, size);
+}
+
 // find TEXT: every occurrence of the bytes of TEXT.
 // findruns MIN: runs of at least MIN bytes that are all 0..3 and use all four
 // values (a horse genome is 240 genes, one letter A/T/G/C each).
@@ -644,6 +692,19 @@ bool scan_command(const char *cmd, const char *rest) {
       for_each_region(find_ptrs, &c);
       fclose(c.f);
       hmp_log("scan ptrs: %d pointers written to %s", c.found, path);
+    } else if (!strcmp(sub, "vecs")) { // scan vecs ADDR -> vecs.txt
+      static VecCtx c;
+      memset(&c, 0, sizeof c);
+      c.target = strtoull(arg, NULL, 16);
+      char path[1200];
+      snprintf(path, sizeof path, "%s/vecs.txt", hmp_home());
+      for_each_region(find_locs, &c);
+      c.f = fopen(path, "w");
+      if (!c.f) return true;
+      for_each_region(find_vecs, &c);
+      fclose(c.f);
+      hmp_log("scan vecs: %d places hold 0x%llx, %d vectors written to %s", c.nlocs,
+              (unsigned long long)c.target, c.found, path);
     } else if (!strcmp(sub, "reset")) {
       scan_reset();
       hmp_log("scan reset");
