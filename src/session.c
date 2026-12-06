@@ -15,6 +15,9 @@ static int64_t g_best_rtt = 1 << 30;
 int64_t g_last_info_ms, g_last_ping_ms, g_last_state_ms, g_joined_ms;
 
 Slot g_slot[MP_MAX]; // host only
+static bool g_host_looking; // client: the host's address is being looked up
+static Bases g_tx, g_rx; // each player's Info base, as sent (host) and received (client)
+static void sure_reset(void);
 char g_relay_str[96]; // the relay to meet through, "" none
 
 // ---------------------------------------------------------------- packets
@@ -55,9 +58,10 @@ static void host_add_or_update(const Info *in, const NetAddr *from, int64_t now)
     if (!s) return; // full
     memset(s, 0, sizeof *s);
     s->used = true;
+    memset(g_tx.ids, 0, sizeof g_tx.ids); // everyone's base again, for the newcomer
     char msg[96];
     snprintf(msg, sizeof msg, "%.16s joined", in->name);
-    note(msg);
+    hmp_log("mp: %s", msg); // the panel's notice comes from the roster
     hmp_log("mp: player %08x is %.16s", in->id, in->name);
   }
   s->info = *in;
@@ -73,7 +77,7 @@ void host_update(int64_t now) {
     if (g_slot[i].used && !g_slot[i].local && now - g_slot[i].last_ms > DROP_MS) {
       char msg[96];
       snprintf(msg, sizeof msg, "%.16s left", g_slot[i].info.name);
-      note(msg);
+      hmp_log("mp: %s", msg);
       g_slot[i].used = false;
     }
   }
@@ -110,16 +114,119 @@ void host_update(int64_t now) {
   g_st_ms = now_ms();
   if (now - g_last_state_ms >= 100) {
     g_last_state_ms = now;
-    static uint8_t wire[sizeof(State) + 64];
-    int wl = state_pack(s, wire, (int)sizeof wire);
-    static bool s_said;
-    if (!s_said && s->n >= 2) {
-      s_said = true;
-      hmp_log("mp: state packet %d bytes for %d players (Info %zu, State %zu)", wl, s->n, sizeof(Info), sizeof(State));
+    static uint8_t wire[8192];
+    int wl = state_pack(s, &g_tx, now, wire, (int)sizeof wire);
+    static int s_packets, s_max;
+    if (s->n >= 2) {
+      s_packets++;
+      if (wl > s_max) s_max = wl;
+      if (s_packets == 50 || s_packets % 3000 == 0)
+        hmp_log("mp: state packet %d bytes for %d players (largest %d)", wl, s->n, s_max);
     }
     for (int i = 0; i < MP_MAX && wl > 0; i++)
       if (g_slot[i].used && !g_slot[i].local) send_pk(&g_slot[i].addr, PK_STATE, wire, (size_t)wl);
   }
+}
+
+// ---------------------------------------------------------------- sure messages
+
+// Chat lines and loan calls must not get lost on the way (UDP drops a packet now and
+// then): each carries a number, everyone it is for answers PK_ACK, and it goes again
+// every half second to those who have not, for ten seconds or until they leave.
+#define SURE_MAX 16
+typedef struct {
+  bool used;
+  uint8_t type;
+  uint16_t len;
+  uint32_t msg;
+  uint32_t wait[MP_MAX]; // players yet to answer (0 = answered)
+  int64_t first_ms, last_ms;
+  uint8_t body[SURE_BODY];
+} Sure;
+static Sure g_sure[SURE_MAX];
+static uint32_t g_sure_no;
+static uint64_t g_seen[64]; // sender << 32 | number, of those that reached me
+static int g_seen_n;
+
+static void sure_reset(void) {
+  memset(g_sure, 0, sizeof g_sure);
+  memset(g_seen, 0, sizeof g_seen);
+  g_seen_n = 0;
+}
+
+static void sure_put(uint32_t to, const Sure *m) {
+  uint8_t buf[sizeof(SureHdr) + SURE_BODY];
+  SureHdr sh = {to, m->msg};
+  memcpy(buf, &sh, sizeof sh);
+  memcpy(buf + sizeof sh, m->body, m->len);
+  if (to) send_to(to, m->type, buf, sizeof sh + m->len);
+  else send_all(m->type, buf, sizeof sh + m->len);
+}
+
+void send_sure(uint32_t to, int type, const void *body, size_t len) {
+  if (len > SURE_BODY) return;
+  Sure *m = &g_sure[0];
+  for (int i = 0; i < SURE_MAX; i++) {
+    if (!g_sure[i].used) {
+      m = &g_sure[i];
+      break;
+    }
+    if (g_sure[i].first_ms < m->first_ms) m = &g_sure[i]; // all busy: the oldest goes
+  }
+  memset(m, 0, sizeof *m);
+  if (!g_sure_no) g_sure_no = plat_random32() | 1; // not 0, and new after a restart
+  m->msg = g_sure_no++;
+  m->type = (uint8_t)type;
+  m->len = (uint16_t)len;
+  memcpy(m->body, body, len);
+  int k = 0;
+  if (to) m->wait[k++] = to;
+  else
+    for (int i = 0; i < g_st.n && k < MP_MAX; i++)
+      if (g_st.p[i].id != g_me.id) m->wait[k++] = g_st.p[i].id;
+  m->used = k > 0;
+  m->first_ms = m->last_ms = now_ms();
+  sure_put(to, m);
+}
+
+void sure_tick(void) {
+  int64_t now = now_ms();
+  for (int i = 0; i < SURE_MAX; i++) {
+    Sure *m = &g_sure[i];
+    if (!m->used || now - m->last_ms < 500) continue;
+    m->last_ms = now;
+    bool waiting = false;
+    for (int k = 0; k < MP_MAX; k++) {
+      if (!m->wait[k]) continue;
+      if (!player(m->wait[k])) m->wait[k] = 0; // gone
+      else {
+        waiting = true;
+        sure_put(m->wait[k], m);
+      }
+    }
+    if (!waiting || now - m->first_ms > 10000) m->used = false;
+  }
+}
+
+static void on_ack(const Hdr *h, const uint8_t *body, int len) {
+  if (len != (int)sizeof(SureHdr)) return;
+  SureHdr a;
+  memcpy(&a, body, sizeof a);
+  for (int i = 0; i < SURE_MAX; i++)
+    if (g_sure[i].used && g_sure[i].msg == a.msg)
+      for (int k = 0; k < MP_MAX; k++)
+        if (g_sure[i].wait[k] == h->from) g_sure[i].wait[k] = 0;
+}
+
+// A sure message for me: answer it, and say whether it is the first copy to arrive.
+static bool sure_first(const Hdr *h, const SureHdr *sh) {
+  SureHdr ack = {h->from, sh->msg};
+  send_to(h->from, PK_ACK, &ack, sizeof ack);
+  uint64_t key = (uint64_t)h->from << 32 | sh->msg;
+  for (int k = 0; k < 64; k++)
+    if (g_seen[k] == key) return false;
+  g_seen[g_seen_n++ % 64] = key;
+  return true;
 }
 
 // ---------------------------------------------------------------- receiving
@@ -174,7 +281,7 @@ void receive(int64_t now) {
       }
       break;
     case PK_STATE:
-      if (g_mode == MODE_CLIENT && state_unpack(body, len, &g_st)) {
+      if (g_mode == MODE_CLIENT && state_unpack(body, len, &g_st, &g_rx)) {
         bool first = !g_st_ms;
         state_clean(&g_st);
         g_st_ms = now;
@@ -190,9 +297,23 @@ void receive(int64_t now) {
           if (g_slot[i].used && !g_slot[i].local && g_slot[i].info.id != h.from)
             net_send(&g_slot[i].addr, buf, (size_t)n);
       break;
-    case PK_CHAT:
-      on_chat(&h, body, len);
-      if (g_mode == MODE_HOST) relay_all(&h, buf, n);
+    case PK_CHAT: // a line someone said, or (PK_LOAN) a lender asking for their animal back
+    case PK_LOAN:
+      if (len >= (int)sizeof(SureHdr)) {
+        SureHdr sh;
+        memcpy(&sh, body, sizeof sh);
+        if (sh.to == 0 && g_mode == MODE_HOST) relay_all(&h, buf, n);
+        if (sh.to == 0 || sh.to == g_me.id) {
+          if (!sure_first(&h, &sh)) break; // a copy sent again: answered, not acted on
+          const uint8_t *b = body + sizeof sh;
+          int bl = len - (int)sizeof sh;
+          if (h.type == PK_CHAT) on_chat(&h, b, bl);
+          else on_loan_call(&h, b, bl);
+        } else if (g_mode == MODE_HOST) {
+          Slot *s = slot_by_id(sh.to);
+          if (s && !s->local) net_send(&s->addr, buf, (size_t)n);
+        }
+      }
       break;
     case PK_CARGO: // what is in their trailer (while they trade)
       on_cargo(h.from, body, len);
@@ -200,14 +321,14 @@ void receive(int64_t now) {
       break;
     case PK_ANIMAL: // an animal they gave me, or (host) someone else
     case PK_GOT:    // ... and the answer
-    case PK_LOAN:   // a lender asking for their animal back
+    case PK_ACK:    // a sure message arrived
       if (len >= 4) {
         uint32_t to;
         memcpy(&to, body, 4);
         if (to == g_me.id) {
           if (h.type == PK_ANIMAL) on_animal(&h, body, len);
           else if (h.type == PK_GOT) on_got(&h, body, len);
-          else on_loan_call(&h, body, len);
+          else on_ack(&h, body, len);
         } else if (g_mode == MODE_HOST) {
           Slot *s = slot_by_id(to);
           if (s && !s->local) net_send(&s->addr, buf, (size_t)n);
@@ -409,6 +530,9 @@ void cfg_save(void) {
 }
 
 static void session_reset(void) {
+  sure_reset();
+  memset(&g_tx, 0, sizeof g_tx);
+  memset(&g_rx, 0, sizeof g_rx);
   memset(&g_st, 0, sizeof g_st);
   memset(g_slot, 0, sizeof g_slot);
   g_st_ms = 0;
@@ -456,8 +580,9 @@ bool start_join(const char *addr) {
     memset(&g_host_addr, 0, sizeof g_host_addr); // the host is tag 0 in the room
     snprintf(g_host_str, sizeof g_host_str, "room %.4s", net_relay_code());
   } else {
-    if (!net_resolve(addr, &g_host_addr)) {
-      note("cannot find that address");
+    // looked up off the game's thread (a name can take seconds): see session_tick
+    if (!net_lookup_start(addr)) {
+      note("that is not an address (HOST:PORT, or a room code)");
       return false;
     }
     if (!net_open(bind_addr(), 0)) return false;
@@ -465,6 +590,8 @@ bool start_join(const char *addr) {
   }
   g_mode = MODE_CLIENT;
   session_reset();
+  memset(&g_host_addr, 0, sizeof g_host_addr); // nothing is sent until it is known
+  g_host_looking = !code;
   g_joined_ms = now_ms();
   char msg[96];
   snprintf(msg, sizeof msg, "joining %s", g_host_str);
@@ -472,8 +599,26 @@ bool start_join(const char *addr) {
   return true;
 }
 
+// Once a frame in a session: the host's address, once its lookup is done.
+void session_tick(void) {
+  if (!g_host_looking) return;
+  int r = net_lookup_poll(&g_host_addr);
+  if (r == NET_LOOKUP_WAITING) return;
+  g_host_looking = false;
+  if (r == NET_LOOKUP_FAILED) {
+    leave_session("cannot find that address");
+    g_off_panel = true;
+  }
+  else {
+    char a[64];
+    net_addr_str(&g_host_addr, a, sizeof a);
+    hmp_log("mp: %s is at %s", g_host_str, a);
+  }
+}
+
 // Back to playing alone.
 void leave_session(const char *why) {
+  g_host_looking = false;
   if (g_mode == MODE_CLIENT) send_pk(&g_host_addr, PK_BYE, NULL, 0);
   net_close();
   g_mode = MODE_OFF;

@@ -822,12 +822,23 @@ void race_draw_cursor(SDL_Renderer *r) {
 
 // ---------------------------------------------------------------- network form
 //
-//   u8 version, f32 progress, rgba cloth, u8 npal, rgba pal[npal],
-//   u8 ncoat [u8 cols, f32 p.x p.y a.x a.y b.x b.y, u8 colour[ncoat]],
-//   u16 ncalls, per call: u8 colour, u8 kind, u8 nv, nv x (i16 x, i16 y) in 1/16 world
-//   units [, nv x (u16 u, u16 v) for the lane number glyph]
-// The coat is a regular grid of quads, so it travels as one origin, two steps and a
-// colour per square: about 1.3 KB per horse per frame in all.
+// A horse as drawn, sent 30 times a second in a race (format 3):
+//   u8 3, f32 progress, rgba cloth, u8 npal, npal x rgba (at most 32 colours),
+//   u8 has_grid [f32 ax ay bx by: the coat squares' edges, i16 ox oy: the first
+//       square's corner; the squares' corners lie on the grid o + i a + j b],
+//   u16 npts: the corners of every other call, each once, in 1/16 world units: i8 dx,
+//       dy from the one before (from 0, 0), or dx = -128 then i16 x, y,
+//   u16 ncalls, then the calls, each starting u8 colour | kind << 5, and then (corner
+//   numbers are u8, or u16 when npts > 256)
+//     WIRE_SQUARE: i8 i, j: a coat square at grid point (i, j), and u8 more: the next
+//                  `more` calls are squares of the same colour at (i+1, j), (i+2, j)...
+//                  (i = -128: a square off the grid, i16 x, y of its corner follow)
+//     WIRE_FAN:    u8 m, a centre and m + 1 rim corners: one plain call of m triangles
+//                  (centre, rim k, rim k+1), like an eye
+//     WIRE_FANS:   the same, as m plain calls of one triangle each (a quad is two)
+//     else:        u8 nv, nv corners, and for the lane number's glyph nv x (u16 u, v).
+// Corners shared by neighbouring triangles travel once, and a row of coat squares in
+// four bytes: a big spotted horse takes about 800 bytes, a plain one about 550.
 
 typedef struct {
   uint8_t *p, *end;
@@ -845,10 +856,11 @@ static void w_bytes(Wr *w, const void *d, size_t n) {
 static void w_u8(Wr *w, uint8_t v) { w_bytes(w, &v, 1); }
 static void w_u16(Wr *w, uint16_t v) { w_bytes(w, &v, 2); }
 static void w_f32(Wr *w, float v) { w_bytes(w, &v, 4); }
-static void w_i16q(Wr *w, float v) { // 1/16 unit fixed point
+
+static int16_t q16(float v) { // 1/16 unit fixed point, clamped
   float q = v * 16.0f;
-  int16_t i = (int16_t)(q > 32767 ? 32767 : (q < -32768 ? -32768 : lrintf(q)));
-  w_bytes(w, &i, 2);
+  if (!(q == q)) return 0; // NaN
+  return (int16_t)(q > 32767 ? 32767 : (q < -32768 ? -32768 : lrintf(q)));
 }
 
 static bool same_rgba(Rgba a, Rgba b) { return a.r == b.r && a.g == b.g && a.b == b.b && a.a == b.a; }
@@ -868,66 +880,196 @@ static bool is_square(const HorsePose *h, const PoseCall *c, float ax, float ay,
          near2(q[5], ox + ax + bx, oy + ay + by);
 }
 
-enum { WIRE_SQUARE = 3 }; // a coat square, sent as its corner only
+enum { WIRE_SQUARE = 3, WIRE_FAN, WIRE_FANS, WIRE_KINDS };
+#define PAL_MAX 32
 
-// Format (version 2): u8 2, f32 progress, rgba cloth, u8 npal, npal rgba,
-// u8 has_square [f32 ax ay bx by: the coat squares' edge vectors], u16 ncalls, then per
-// call u8 colour index, u8 kind, and either (WIRE_SQUARE) i16 x, y of its corner, or
-// u8 nv, nv * (i16 x, y) [+ nv * (u16 u, v) for digits]. Positions in 1/16 world units.
+typedef struct {
+  float ox, oy, ax, ay, bx, by;
+} Grid;
+
+// Grid point (i, j). Not inlined, so the sender (checking) and the receiver (drawing)
+// work it out with the very same instructions.
+__attribute__((noinline)) static void grid_pt(const Grid *g, int i, int j, float *x, float *y) {
+  *x = g->ox + (float)i * g->ax + (float)j * g->bx;
+  *y = g->oy + (float)i * g->ay + (float)j * g->by;
+}
+
+// The grid point within half a step of the 1/16 grid of (x, y), if there is one.
+static bool on_grid(const Grid *g, float x, float y, int *i, int *j) {
+  float det = g->ax * g->by - g->ay * g->bx;
+  if (fabsf(det) < 1e-3f) return false;
+  float dx = x - g->ox, dy = y - g->oy;
+  float fi = (dx * g->by - dy * g->bx) / det, fj = (g->ax * dy - g->ay * dx) / det;
+  if (!(fabsf(fi) < 127.4f && fabsf(fj) < 127.4f)) return false;
+  *i = (int)lrintf(fi);
+  *j = (int)lrintf(fj);
+  float gx, gy;
+  grid_pt(g, *i, *j, &gx, &gy);
+  return fabsf(gx - x) <= 1.0f / 32 && fabsf(gy - y) <= 1.0f / 32;
+}
+
+// Corners, each once: a hash of the 1/16 positions seen in this pose.
+#define PT_HASH 8192
+static uint32_t g_pt_key[PT_HASH];
+static uint16_t g_pt_val[PT_HASH], g_pt_gen[PT_HASH], g_gen;
+static int16_t g_pt_x[POSE_MAX_VERTS], g_pt_y[POSE_MAX_VERTS];
+static int g_npts;
+
+static int pt_index(int16_t x, int16_t y) {
+  uint32_t key = (uint32_t)(uint16_t)x << 16 | (uint16_t)y;
+  uint32_t h = (key * 2654435761u) >> 19; // 13 bits
+  for (;; h = (h + 1) & (PT_HASH - 1)) {
+    if (g_pt_gen[h] != g_gen) { // free: a new corner
+      g_pt_gen[h] = g_gen;
+      g_pt_key[h] = key;
+      g_pt_val[h] = (uint16_t)g_npts;
+      g_pt_x[g_npts] = x;
+      g_pt_y[g_npts] = y;
+      return g_npts++;
+    }
+    if (g_pt_key[h] == key) return g_pt_val[h];
+  }
+}
+
 int pose_encode(const HorsePose *h, uint8_t *buf, int cap) {
   Wr w = {buf, buf + cap, true};
-  Rgba pal[64];
+  Rgba pal[PAL_MAX];
   int npal = 0;
-  uint8_t idx[POSE_MAX_CALLS];
-  for (int i = 0; i < h->ncalls; i++) {
+  static uint8_t idx[POSE_MAX_CALLS];
+  int ncalls = h->ncalls < 0 ? 0 : h->ncalls > POSE_MAX_CALLS ? POSE_MAX_CALLS : h->ncalls;
+  for (int i = 0; i < ncalls; i++) {
     int k = 0;
     while (k < npal && !same_rgba(pal[k], h->call[i].col)) k++;
-    if (k == npal && npal < 64) pal[npal++] = h->call[i].col;
+    if (k == npal && npal < PAL_MAX) pal[npal++] = h->call[i].col;
     idx[i] = (uint8_t)(k < npal ? k : npal - 1);
   }
-  w_u8(&w, 2);
+  // the coat squares' grid: the first square's edges and corner
+  Grid g = {0};
+  bool has_grid = false;
+  for (int i = 0; i < ncalls && !has_grid; i++) {
+    const PoseCall *c = &h->call[i];
+    if (c->kind != POSE_COAT || c->nv != 6) continue;
+    const float(*q)[2] = &h->xy[c->first];
+    g.ax = q[1][0] - q[0][0];
+    g.ay = q[1][1] - q[0][1];
+    g.bx = q[2][0] - q[0][0];
+    g.by = q[2][1] - q[0][1];
+    g.ox = (float)q16(q[0][0]) / 16.0f;
+    g.oy = (float)q16(q[0][1]) / 16.0f;
+    has_grid = is_square(h, c, g.ax, g.ay, g.bx, g.by);
+  }
+  // each call: a square on the grid (sq 1, at gi gj), off it (2), or corners (0)
+  static uint8_t sq[POSE_MAX_CALLS];
+  static int8_t gi[POSE_MAX_CALLS], gj[POSE_MAX_CALLS];
+  static uint16_t vi[POSE_MAX_VERTS]; // corner numbers, per vertex
+  if (++g_gen == 0) {
+    memset(g_pt_gen, 0, sizeof g_pt_gen);
+    g_gen = 1;
+  }
+  g_npts = 0;
+  for (int i = 0; i < ncalls; i++) {
+    const PoseCall *c = &h->call[i];
+    sq[i] = 0;
+    if (has_grid && is_square(h, c, g.ax, g.ay, g.bx, g.by)) {
+      int a, b;
+      sq[i] = on_grid(&g, h->xy[c->first][0], h->xy[c->first][1], &a, &b) ? 1 : 2;
+      gi[i] = (int8_t)(sq[i] == 1 ? a : 0);
+      gj[i] = (int8_t)(sq[i] == 1 ? b : 0);
+      continue;
+    }
+    int nv = c->nv > 255 ? 255 : c->nv;
+    for (int k = 0; k < nv && c->first + k < POSE_MAX_VERTS; k++)
+      vi[c->first + k] = (uint16_t)pt_index(q16(h->xy[c->first + k][0]), q16(h->xy[c->first + k][1]));
+  }
+
+  w_u8(&w, 3);
   w_f32(&w, h->progress);
   w_bytes(&w, &h->cloth, 4);
   w_u8(&w, (uint8_t)npal);
   w_bytes(&w, pal, (size_t)npal * 4);
-  // the edge vectors of the first coat square stand for all of them
-  float ax = 0, ay = 0, bx = 0, by = 0;
-  bool has_sq = false;
-  for (int i = 0; i < h->ncalls && !has_sq; i++) {
-    const PoseCall *c = &h->call[i];
-    if (c->kind != POSE_COAT || c->nv != 6) continue;
-    const float(*q)[2] = &h->xy[c->first];
-    ax = q[1][0] - q[0][0];
-    ay = q[1][1] - q[0][1];
-    bx = q[2][0] - q[0][0];
-    by = q[2][1] - q[0][1];
-    has_sq = is_square(h, c, ax, ay, bx, by);
+  w_u8(&w, has_grid);
+  if (has_grid) {
+    w_f32(&w, g.ax);
+    w_f32(&w, g.ay);
+    w_f32(&w, g.bx);
+    w_f32(&w, g.by);
+    w_u16(&w, (uint16_t)q16(g.ox));
+    w_u16(&w, (uint16_t)q16(g.oy));
   }
-  w_u8(&w, has_sq);
-  if (has_sq) {
-    w_f32(&w, ax);
-    w_f32(&w, ay);
-    w_f32(&w, bx);
-    w_f32(&w, by);
+  w_u16(&w, (uint16_t)g_npts);
+  int lx = 0, ly = 0;
+  for (int k = 0; k < g_npts; k++) {
+    int dx = g_pt_x[k] - lx, dy = g_pt_y[k] - ly;
+    if (dx >= -127 && dx <= 127 && dy >= -128 && dy <= 127) {
+      w_u8(&w, (uint8_t)(int8_t)dx);
+      w_u8(&w, (uint8_t)(int8_t)dy);
+    } else {
+      w_u8(&w, 0x80);
+      w_u16(&w, (uint16_t)g_pt_x[k]);
+      w_u16(&w, (uint16_t)g_pt_y[k]);
+    }
+    lx = g_pt_x[k];
+    ly = g_pt_y[k];
   }
-  w_u16(&w, (uint16_t)h->ncalls);
-  for (int i = 0; i < h->ncalls; i++) {
+  bool wide = g_npts > 256;
+  w_u16(&w, (uint16_t)ncalls);
+  for (int i = 0; i < ncalls; i++) {
     const PoseCall *c = &h->call[i];
-    w_u8(&w, idx[i]);
-    if (has_sq && is_square(h, c, ax, ay, bx, by)) {
-      w_u8(&w, WIRE_SQUARE);
-      w_i16q(&w, h->xy[c->first][0]);
-      w_i16q(&w, h->xy[c->first][1]);
+    if (sq[i]) {
+      w_u8(&w, (uint8_t)(idx[i] | WIRE_SQUARE << 5));
+      if (sq[i] == 2) {
+        w_u8(&w, 0x80);
+        w_u16(&w, (uint16_t)q16(h->xy[c->first][0]));
+        w_u16(&w, (uint16_t)q16(h->xy[c->first][1]));
+        continue;
+      }
+      int more = 0; // the rest of the row, in the same colour
+      while (more < 255 && i + more + 1 < ncalls && sq[i + more + 1] == 1 && idx[i + more + 1] == idx[i] &&
+             gj[i + more + 1] == gj[i] && gi[i + more + 1] == gi[i] + more + 1)
+        more++;
+      w_u8(&w, (uint8_t)gi[i]);
+      w_u8(&w, (uint8_t)gj[i]);
+      w_u8(&w, (uint8_t)more);
+      i += more;
       continue;
     }
+    int kind = c->kind == POSE_DIGIT ? POSE_DIGIT : c->kind == POSE_COAT ? POSE_COAT : POSE_PLAIN;
     int nv = c->nv > 255 ? 255 : c->nv;
-    w_u8(&w, c->kind);
+    if (kind == POSE_PLAIN && nv >= 3 && nv % 3 == 0) {
+      const uint16_t *v = &vi[c->first];
+      int m = nv / 3, calls = 1;
+      bool fan = true; // one call of m triangles round a centre
+      for (int t = 1; t < m && fan; t++) fan = v[3 * t] == v[0] && v[3 * t + 1] == v[3 * t - 1];
+      if (nv == 3) { // or single triangles in a row of calls, each going on round v[0]
+        m = 1;
+        while (m < 255 && i + m < ncalls && !sq[i + m] && h->call[i + m].kind == POSE_PLAIN &&
+               h->call[i + m].nv == 3 && idx[i + m] == idx[i] && vi[h->call[i + m].first] == v[0] &&
+               vi[h->call[i + m].first + 1] == vi[h->call[i + m - 1].first + 2])
+          m++;
+        calls = m;
+        fan = m > 1;
+      }
+      if (fan && m <= 255) {
+        w_u8(&w, (uint8_t)(idx[i] | (calls > 1 ? WIRE_FANS : WIRE_FAN) << 5));
+        w_u8(&w, (uint8_t)m);
+        for (int k = 0; k <= m + 1; k++) { // centre, then the rim
+          int at = calls > 1 ? (k == 0 ? h->call[i].first : k == 1 ? h->call[i].first + 1
+                                                                    : h->call[i + k - 2].first + 2)
+                             : (k == 0 ? c->first : k == 1 ? c->first + 1 : c->first + 3 * (k - 2) + 2);
+          if (wide) w_u16(&w, vi[at]);
+          else w_u8(&w, (uint8_t)vi[at]);
+        }
+        i += calls - 1;
+        continue;
+      }
+    }
+    w_u8(&w, (uint8_t)(idx[i] | kind << 5));
     w_u8(&w, (uint8_t)nv);
     for (int k = 0; k < nv; k++) {
-      w_i16q(&w, h->xy[c->first + k][0]);
-      w_i16q(&w, h->xy[c->first + k][1]);
+      if (wide) w_u16(&w, vi[c->first + k]);
+      else w_u8(&w, (uint8_t)vi[c->first + k]);
     }
-    if (c->kind == POSE_DIGIT) {
+    if (kind == POSE_DIGIT) {
       for (int k = 0; k < nv; k++) {
         w_u16(&w, (uint16_t)lrintf(h->uv[c->first + k][0] * 65535.0f));
         w_u16(&w, (uint16_t)lrintf(h->uv[c->first + k][1] * 65535.0f));
@@ -953,8 +1095,8 @@ static void r_bytes(Rd *r, void *d, size_t n) {
 }
 static uint8_t r_u8(Rd *r) { uint8_t v; r_bytes(r, &v, 1); return v; }
 static uint16_t r_u16(Rd *r) { uint16_t v; r_bytes(r, &v, 2); return v; }
+static int16_t r_i16(Rd *r) { int16_t v; r_bytes(r, &v, 2); return v; }
 static float r_f32(Rd *r) { float v; r_bytes(r, &v, 4); return v; }
-static float r_i16q(Rd *r) { int16_t v; r_bytes(r, &v, 2); return (float)v / 16.0f; }
 
 static bool add_vert(HorsePose *h, float x, float y) {
   if (h->nverts >= POSE_MAX_VERTS) return false;
@@ -965,58 +1107,122 @@ static bool add_vert(HorsePose *h, float x, float y) {
   return true;
 }
 
+static bool add_square(HorsePose *h, Rgba col, const Grid *g, float ox, float oy) {
+  if (h->ncalls >= POSE_MAX_CALLS || h->nverts + 6 > POSE_MAX_VERTS) return false;
+  PoseCall *c = &h->call[h->ncalls++];
+  c->first = (uint16_t)h->nverts;
+  c->nv = 6;
+  c->kind = POSE_COAT;
+  c->col = col;
+  add_vert(h, ox, oy);
+  add_vert(h, ox + g->ax, oy + g->ay);
+  add_vert(h, ox + g->bx, oy + g->by);
+  add_vert(h, ox + g->ax, oy + g->ay);
+  add_vert(h, ox + g->bx, oy + g->by);
+  add_vert(h, ox + g->ax + g->bx, oy + g->ay + g->by);
+  return true;
+}
+
 bool pose_decode(const uint8_t *buf, int len, HorsePose *h) {
   Rd r = {buf, buf + len, true};
   memset(h, 0, offsetof(HorsePose, call));
   h->ncalls = h->nverts = 0;
-  if (r_u8(&r) != 2) return false;
+  if (r_u8(&r) != 3) return false;
   h->progress = r_f32(&r);
   r_bytes(&r, &h->cloth, 4);
   int npal = r_u8(&r);
-  Rgba pal[256];
+  if (npal > PAL_MAX) return false;
+  Rgba pal[PAL_MAX];
   r_bytes(&r, pal, (size_t)npal * 4);
-  float ax = 0, ay = 0, bx = 0, by = 0;
-  bool has_sq = r_u8(&r) != 0;
-  if (has_sq) {
-    ax = r_f32(&r);
-    ay = r_f32(&r);
-    bx = r_f32(&r);
-    by = r_f32(&r);
+  Grid g = {0};
+  bool has_grid = r_u8(&r) != 0;
+  if (has_grid) {
+    g.ax = r_f32(&r);
+    g.ay = r_f32(&r);
+    g.bx = r_f32(&r);
+    g.by = r_f32(&r);
+    g.ox = (float)r_i16(&r) / 16.0f;
+    g.oy = (float)r_i16(&r) / 16.0f;
   }
   // from the network: numbers must be numbers (a NaN would stick in the camera)
-  if (!isfinite(h->progress) || !isfinite(ax) || !isfinite(ay) || !isfinite(bx) || !isfinite(by) ||
-      fabsf(h->progress) > 100.0f || fabsf(ax) > 1000.0f || fabsf(ay) > 1000.0f || fabsf(bx) > 1000.0f ||
-      fabsf(by) > 1000.0f)
+  if (!isfinite(h->progress) || !isfinite(g.ax) || !isfinite(g.ay) || !isfinite(g.bx) || !isfinite(g.by) ||
+      fabsf(h->progress) > 100.0f || fabsf(g.ax) > 1000.0f || fabsf(g.ay) > 1000.0f || fabsf(g.bx) > 1000.0f ||
+      fabsf(g.by) > 1000.0f)
     return false;
+  int npts = r_u16(&r);
+  if (npts > POSE_MAX_VERTS) return false;
+  static float px[POSE_MAX_VERTS], py[POSE_MAX_VERTS];
+  int lx = 0, ly = 0;
+  for (int k = 0; k < npts && r.ok; k++) {
+    int8_t dx = (int8_t)r_u8(&r);
+    if (dx == -128) {
+      lx = r_i16(&r);
+      ly = r_i16(&r);
+    } else {
+      lx += dx;
+      ly += (int8_t)r_u8(&r);
+    }
+    px[k] = (float)lx / 16.0f;
+    py[k] = (float)ly / 16.0f;
+  }
+  bool wide = npts > 256;
   int n = r_u16(&r);
-  for (int i = 0; i < n && r.ok; i++) {
-    int ci = r_u8(&r), kind = r_u8(&r);
-    if (h->ncalls >= POSE_MAX_CALLS) return false;
-    PoseCall *c = &h->call[h->ncalls];
-    c->first = (uint16_t)h->nverts;
-    c->col = ci < npal ? pal[ci] : (Rgba){255, 255, 255, 255};
+  if (n > POSE_MAX_CALLS) return false;
+  while (h->ncalls < n && r.ok) {
+    int ck = r_u8(&r), ci = ck & 31, kind = ck >> 5;
+    if (kind >= WIRE_KINDS) return false;
+    Rgba col = ci < npal ? pal[ci] : (Rgba){255, 255, 255, 255};
     if (kind == WIRE_SQUARE) {
-      if (!has_sq || h->nverts + 6 > POSE_MAX_VERTS) return false;
-      float ox = r_i16q(&r), oy = r_i16q(&r);
-      c->nv = 6;
-      c->kind = POSE_COAT;
-      add_vert(h, ox, oy);
-      add_vert(h, ox + ax, oy + ay);
-      add_vert(h, ox + bx, oy + by);
-      add_vert(h, ox + ax, oy + ay);
-      add_vert(h, ox + bx, oy + by);
-      add_vert(h, ox + ax + bx, oy + ay + by);
-      h->ncalls++;
+      if (!has_grid) return false;
+      int8_t i = (int8_t)r_u8(&r);
+      if (i == -128) {
+        float ox = (float)r_i16(&r) / 16.0f, oy = (float)r_i16(&r) / 16.0f;
+        if (!add_square(h, col, &g, ox, oy)) return false;
+        continue;
+      }
+      int8_t j = (int8_t)r_u8(&r);
+      int more = r_u8(&r);
+      if (h->ncalls + 1 + more > n) return false;
+      for (int m = 0; m <= more; m++) {
+        float ox, oy;
+        grid_pt(&g, i + m, j, &ox, &oy);
+        if (fabsf(ox) > 2048 || fabsf(oy) > 2048 || !add_square(h, col, &g, ox, oy)) return false;
+      }
+      continue;
+    }
+    if (kind == WIRE_FAN || kind == WIRE_FANS) {
+      int m = r_u8(&r), calls = kind == WIRE_FANS ? m : 1;
+      if (m == 0 || h->ncalls + calls > n || h->nverts + 3 * m > POSE_MAX_VERTS) return false;
+      int centre = wide ? r_u16(&r) : r_u8(&r), last = wide ? r_u16(&r) : r_u8(&r);
+      if (centre >= npts || last >= npts) return false;
+      for (int t = 0; t < m; t++) {
+        if (t == 0 || calls > 1) {
+          PoseCall *c = &h->call[h->ncalls++];
+          c->first = (uint16_t)h->nverts;
+          c->nv = (uint16_t)(calls > 1 ? 3 : 3 * m);
+          c->kind = POSE_PLAIN;
+          c->col = col;
+        }
+        int next = wide ? r_u16(&r) : r_u8(&r);
+        if (next >= npts) return false;
+        add_vert(h, px[centre], py[centre]);
+        add_vert(h, px[last], py[last]);
+        add_vert(h, px[next], py[next]);
+        last = next;
+      }
       continue;
     }
     int nv = r_u8(&r);
-    if (h->nverts + nv > POSE_MAX_VERTS || nv % 3 || (kind != POSE_PLAIN && kind != POSE_DIGIT)) return false;
+    if (h->nverts + nv > POSE_MAX_VERTS || nv % 3) return false;
+    PoseCall *c = &h->call[h->ncalls++];
+    c->first = (uint16_t)h->nverts;
     c->nv = (uint16_t)nv;
     c->kind = (uint8_t)kind;
-    h->ncalls++;
+    c->col = col;
     for (int k = 0; k < nv; k++) {
-      float x = r_i16q(&r), y = r_i16q(&r);
-      add_vert(h, x, y);
+      int v = wide ? r_u16(&r) : r_u8(&r);
+      if (v >= npts) return false;
+      add_vert(h, px[v], py[v]);
     }
     if (kind == POSE_DIGIT) {
       for (int k = 0; k < nv; k++) {

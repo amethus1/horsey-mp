@@ -14,9 +14,18 @@
 #define DEFAULT_PORT 47800
 
 enum { PH_LOBBY = 0, PH_COUNTDOWN, PH_RACING, PH_RESULTS };
-enum { PK_INFO = 1, PK_STATE, PK_PING, PK_PONG, PK_POSE, PK_BYE, PK_TRUCK, PK_CARGO, PK_ANIMAL, PK_GOT, PK_CHAT, PK_LOAN };
-#define PROTO_VERSION 10 // players need the same mod version to see each other
+enum { PK_INFO = 1, PK_STATE, PK_PING, PK_PONG, PK_POSE, PK_BYE, PK_TRUCK, PK_CARGO, PK_ANIMAL, PK_GOT, PK_CHAT, PK_LOAN, PK_ACK };
+#define PROTO_VERSION 11 // players need the same mod version to see each other
 #define CHAT_LEN 96 // PK_CHAT: one line of text, ended by a 0
+
+// Messages that must arrive (PK_CHAT, PK_LOAN) start with this: who it is for (0 =
+// everyone) and the sender's number for it. Each player it reaches answers PK_ACK with
+// the same header (to = the sender), and the sender sends it again until they have.
+typedef struct __attribute__((packed)) {
+  uint32_t to;
+  uint32_t msg;
+} SureHdr;
+#define SURE_BODY CHAT_LEN // the most a sure message carries after its header
 
 typedef struct __attribute__((packed)) {
   uint32_t magic;
@@ -128,9 +137,26 @@ typedef struct __attribute__((packed)) {
   uint16_t len; // PK_ANIMAL: the packed animal follows
 } AnimalHdr;
 
-// The session on the wire: only the players there are and the trades under way.
-int state_pack(const State *s, uint8_t *out, int cap);
-bool state_unpack(const uint8_t *in, int len, State *s);
+// The session on the wire: only the players there are and the trades under way. Each
+// player's Info travels as the bytes that changed since a "base", a copy of it both
+// sides keep: the host makes a new base when the changes grow, every few seconds and
+// when someone joins, and sends it whole twice. With bases NULL every Info goes whole.
+typedef struct {
+  uint32_t id;    // 0 = free
+  uint8_t no;     // which base of theirs this is
+  bool have;      // (receiver) this base arrived
+  uint8_t fulls;  // (sender) times left to send it whole
+  int64_t renew;  // (sender) when to make a new one
+  Info info;
+} InfoBase;
+typedef struct {
+  InfoBase b[MP_MAX];
+  uint32_t ids[MP_MAX]; // (sender) who was in the last packet, to see newcomers
+} Bases;
+int state_pack(const State *s, Bases *bases, int64_t now, uint8_t *out, int cap);
+// s holds the last state on the way in (players whose Info cannot be made from this
+// packet keep theirs) and the new one on the way out; a bad packet changes nothing.
+bool state_unpack(const uint8_t *in, int len, State *s, Bases *bases);
 // What came off the network, made safe for the rest of the mod.
 void info_clean(Info *p);
 void state_clean(State *s);

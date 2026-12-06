@@ -179,3 +179,13 @@ SDL_Surface *SDL_RenderReadPixels(SDL_Renderer *renderer, const SDL_Rect *rect);
 SDL_Surface *SDL_ScaleSurface(SDL_Surface *surface, int w, int h, int scale_mode);
 bool SDL_SavePNG(SDL_Surface *surface, const char *file);
 void SDL_DestroySurface(SDL_Surface *surface);
+
+bool SDL_SetRenderClipRect(SDL_Renderer *renderer, const SDL_Rect *rect);
+bool SDL_GetRenderClipRect(SDL_Renderer *renderer, SDL_Rect *rect);
+bool SDL_RenderClipEnabled(SDL_Renderer *renderer);
+
+bool SDL_StartTextInput(SDL_Window *window);
+bool SDL_StopTextInput(SDL_Window *window);
+bool SDL_TextInputActive(SDL_Window *window);
+bool SDL_SetClipboardText(const char *text);
+char *SDL_GetClipboardText(void);

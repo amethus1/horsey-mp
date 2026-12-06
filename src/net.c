@@ -1,5 +1,6 @@
 // Peer-to-peer UDP for Horsey MP: one non-blocking socket, polled once per frame
-// from the game's main thread (no threads). Peers are added by address
+// from the game's main thread. Only looking up a name (the relay's, or a host's
+// given by name) runs on a thread of its own, so a slow DNS never stalls the game. Peers are added by address
 // ("connect HOST:PORT") or learned when a valid packet arrives from them, so only
 // one player needs to know the other's address.
 #include "net.h"
@@ -66,6 +67,7 @@ static void set_nonblocking(sock_t s) {
 #include <net/if.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <pthread.h>
 #include <sys/socket.h>
 #include <unistd.h>
 typedef int sock_t;
@@ -79,6 +81,54 @@ typedef int sock_t;
 static bool sock_init(void) { return true; }
 
 static void set_nonblocking(sock_t s) { fcntl(s, F_SETFL, fcntl(s, F_GETFL) | O_NONBLOCK); }
+#endif
+#include <stdatomic.h>
+
+// A detached thread running fn(arg); 0 when it started, else an error number.
+#ifdef _WIN32
+typedef struct {
+  void *(*fn)(void *);
+  void *arg;
+} ThreadStart;
+static DWORD WINAPI thread_tramp(LPVOID p) {
+  ThreadStart s = *(ThreadStart *)p;
+  free(p);
+  s.fn(s.arg);
+  return 0;
+}
+static int start_detached(void *(*fn)(void *), void *arg) {
+  ThreadStart *s = malloc(sizeof *s);
+  if (!s) return ENOMEM;
+  s->fn = fn;
+  s->arg = arg;
+  HANDLE h = CreateThread(NULL, 0, thread_tramp, s, 0, NULL);
+  if (!h) {
+    free(s);
+    return (int)GetLastError();
+  }
+  CloseHandle(h);
+  return 0;
+}
+// 0..n-1, for the test packet loss only.
+static unsigned rand_below(unsigned n) {
+  static bool seeded;
+  if (!seeded) {
+    srand((unsigned)GetTickCount());
+    seeded = true;
+  }
+  return (unsigned)rand() % n;
+}
+#else
+static int start_detached(void *(*fn)(void *), void *arg) {
+  pthread_t t;
+  pthread_attr_t at;
+  pthread_attr_init(&at);
+  pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+  int err = pthread_create(&t, &at, fn, arg);
+  pthread_attr_destroy(&at);
+  return err;
+}
+static unsigned rand_below(unsigned n) { return arc4random_uniform(n); }
 #endif
 
 static sock_t g_sock = BAD_SOCK;
@@ -119,16 +169,31 @@ bool net_open(const char *bind_host, int port) {
 
 int net_port(void) { return g_port; }
 
-bool net_resolve(const char *host_port, NetAddr *out) {
-  char host[256];
-  snprintf(host, sizeof host, "%s", host_port);
+// "host:port" (port 47800 when left out) into its parts; false when the port is bad.
+static bool split_host_port(const char *host_port, char *host, size_t hn, int *port) {
+  snprintf(host, hn, "%s", host_port);
   char *colon = strrchr(host, ':');
-  int port = 47800;
+  *port = 47800;
   if (colon) {
     *colon = 0;
-    port = atoi(colon + 1);
+    *port = atoi(colon + 1);
   }
-  if (port <= 0 || port > 65535 || !sock_init()) return false;
+  return *port > 0 && *port <= 65535 && host[0];
+}
+
+// A name lookup, which can take seconds (it blocks), so it runs on its own thread.
+// The game's thread polls it; if the game stops waiting first (net_close), whichever
+// side is last frees it.
+enum { LOOK_RUNNING = 0, LOOK_OK, LOOK_FAILED, LOOK_ABANDONED };
+typedef struct {
+  char host[256];
+  int port;
+  NetAddr addr;
+  _Atomic int state;
+} Lookup;
+static Lookup *g_look; // the lookup under way, NULL none
+
+static bool lookup_now(const char *host, int port, NetAddr *out) {
   struct addrinfo hints, *res = NULL;
   memset(&hints, 0, sizeof hints);
   hints.ai_family = AF_INET;
@@ -139,6 +204,63 @@ bool net_resolve(const char *host_port, NetAddr *out) {
   out->port = htons((uint16_t)port);
   freeaddrinfo(res);
   return true;
+}
+
+static void *lookup_run(void *arg) {
+  Lookup *l = arg;
+  NetAddr a;
+  bool ok = lookup_now(l->host, l->port, &a);
+  l->addr = a;
+  int running = LOOK_RUNNING;
+  if (!atomic_compare_exchange_strong(&l->state, &running, ok ? LOOK_OK : LOOK_FAILED))
+    free(l); // nobody is waiting for it any more
+  return NULL;
+}
+
+static void lookup_drop(void) {
+  if (!g_look) return;
+  int running = LOOK_RUNNING;
+  if (!atomic_compare_exchange_strong(&g_look->state, &running, LOOK_ABANDONED))
+    free(g_look); // it had finished: nobody else holds it
+  g_look = NULL;
+}
+
+bool net_lookup_start(const char *host_port) {
+  lookup_drop();
+  if (!sock_init()) return false; // Windows: lookups need Winsock started
+  Lookup *l = calloc(1, sizeof *l);
+  if (!l) return false;
+  if (!split_host_port(host_port, l->host, sizeof l->host, &l->port)) {
+    free(l);
+    return false;
+  }
+  struct in_addr in;
+  if (inet_pton(AF_INET, l->host, &in) == 1) { // a number: nothing to look up
+    l->addr.ip = in.s_addr;
+    l->addr.port = htons((uint16_t)l->port);
+    atomic_store(&l->state, LOOK_OK);
+    g_look = l;
+    return true;
+  }
+  atomic_store(&l->state, LOOK_RUNNING);
+  int err = start_detached(lookup_run, l);
+  if (err) {
+    hmp_log("net: cannot start a lookup thread (%d)", err);
+    free(l);
+    return false;
+  }
+  g_look = l;
+  return true;
+}
+
+int net_lookup_poll(NetAddr *out) {
+  if (!g_look) return NET_LOOKUP_FAILED;
+  int st = atomic_load(&g_look->state);
+  if (st == LOOK_RUNNING) return NET_LOOKUP_WAITING;
+  if (st == LOOK_OK) *out = g_look->addr;
+  free(g_look);
+  g_look = NULL;
+  return st == LOOK_OK ? NET_LOOKUP_OK : NET_LOOKUP_FAILED;
 }
 
 void net_addr_str(const NetAddr *a, char *out, size_t n) {
@@ -154,12 +276,24 @@ static int relay_recv(uint8_t *buf, int n, NetAddr *from);
 static bool g_relay;
 static NetAddr g_relay_addr;
 
+// Tests: HMP_LOSS=N drops N% of the packets this copy sends, as a bad network would.
+static bool lose_one(void) {
+  static int loss = -1;
+  if (loss < 0) {
+    const char *e = getenv("HMP_LOSS");
+    loss = e ? atoi(e) : 0;
+    if (loss) hmp_log("net: dropping %d%% of packets sent (HMP_LOSS)", loss);
+  }
+  return loss > 0 && (int)rand_below(100) < loss;
+}
+
 void net_send(const NetAddr *to, const void *data, size_t len) {
-  if (g_sock == BAD_SOCK) return;
+  if (g_sock == BAD_SOCK || lose_one()) return;
   if (g_relay) {
     relay_send(to, data, len);
     return;
   }
+  if (!to->port) return; // an address still being looked up
   struct sockaddr_in a;
   memset(&a, 0, sizeof a);
   a.sin_family = AF_INET;
@@ -210,6 +344,7 @@ typedef struct __attribute__((packed)) {
 } RelayHdr;
 
 static int g_relay_state; // NET_RELAY_*
+static bool g_relay_looking; // the relay's name is being looked up
 static char g_room[5];
 static int g_relay_err;
 static int64_t g_relay_sent_ms, g_relay_start_ms;
@@ -237,10 +372,12 @@ static void relay_hello(void) {
 }
 
 bool net_relay_open(const char *relay, const char *code) {
-  if (!net_resolve(relay, &g_relay_addr)) {
-    hmp_log("net: cannot resolve the relay %s", relay);
+  if (!net_lookup_start(relay)) {
+    hmp_log("net: bad relay address %s", relay);
     return false;
   }
+  memset(&g_relay_addr, 0, sizeof g_relay_addr);
+  g_relay_looking = true;
   if (g_sock == BAD_SOCK && !net_open("0.0.0.0", 0)) return false;
   g_relay = true;
   memset(g_room, 0, sizeof g_room);
@@ -250,7 +387,7 @@ bool net_relay_open(const char *relay, const char *code) {
   g_relay_state = NET_RELAY_WAITING;
   g_relay_err = 0;
   g_relay_start_ms = mono_ms();
-  relay_hello();
+  net_tick(); // a numeric address says hello at once
   hmp_log("net: relay %s, %s", relay, code ? "joining a room" : "asking for a room");
   return true;
 }
@@ -263,6 +400,22 @@ int net_relay_error(void) { return g_relay_err; }
 void net_tick(void) {
   if (!g_relay) return;
   int64_t now = mono_ms();
+  if (g_relay_looking) {
+    int r = net_lookup_poll(&g_relay_addr);
+    if (r == NET_LOOKUP_FAILED) {
+      g_relay_looking = false;
+      g_relay_state = NET_RELAY_FAILED;
+      g_relay_err = NET_RELAY_NO_NAME;
+      hmp_log("net: cannot find the relay");
+      return;
+    }
+    if (r == NET_LOOKUP_WAITING && now - g_relay_start_ms <= 10000) return;
+    g_relay_looking = false;
+    if (r == NET_LOOKUP_OK) {
+      relay_hello();
+      return;
+    }
+  }
   if (g_relay_state == NET_RELAY_WAITING) {
     if (now - g_relay_start_ms > 10000) {
       g_relay_state = NET_RELAY_FAILED;
@@ -356,6 +509,8 @@ void net_lan_ip(char *out, size_t n) {
 }
 
 void net_close(void) {
+  lookup_drop();
+  g_relay_looking = false;
   if (g_sock != BAD_SOCK) close_sock(g_sock);
   g_sock = BAD_SOCK;
   g_port = 0;

@@ -219,21 +219,26 @@ void view_race(SDL_Renderer *r, int out_w, int out_h, const RaceView *v) {
     char tag[48]; // "<" when the horse has dropped behind the camera
     bool behind = L->pose && L->pose->valid && view_track_x(L->pose->progress) + 30.0f < g_cam;
     snprintf(tag, sizeof tag, "%s%s", behind ? "< " : "", L->name);
-    float w = (float)strlen(tag) * h;
-    quad(NULL, 2, top, 2 + w + 4, top + h + 3, 0, 0, 0, 0, (Rgba){255, 255, 255, 190}, true);
+    // the tag as wide as its text (world units); mine tinted blue
+    float w = (font_ready() ? font_width(h * g_s / FONT_CAP, tag) : (float)strlen(tag) * h * g_s) / g_s;
+    Rgba bg = L->mine ? (Rgba){205, 232, 255, 225} : (Rgba){255, 255, 255, 200};
+    quad(NULL, 2, top, 2 + w + 4, top + h + 3, 0, 0, 0, 0, bg, true);
     text_px(4.0f * g_s, (top + 1.5f) * g_s, h * g_s, L->col, tag);
+    if (L->backed) { // my bet is on it: a gold "$"
+      float bx = 2 + w + 5, bw = (font_ready() ? font_width(h * g_s / FONT_CAP, "$") / g_s : h) + 3;
+      quad(NULL, bx, top, bx + bw, top + h + 3, 0, 0, 0, 0, (Rgba){240, 180, 30, 235}, true);
+      text_px((bx + 1.5f) * g_s, (top + 1.5f) * g_s, h * g_s, (Rgba){255, 255, 255, 255}, "$");
+    }
     if (L->place) {
       float px = (TRACK_FINISH_X + 8 - g_cam) * g_s;
       float py = (track_lane_ground(i, g_lanes) - (pitch < 20.0f ? pitch - 2.0f : 20.0f)) * g_s;
-      float bigh = (pitch < 20.0f ? 7.0f : 9.0f) * g_s;
+      float bigh = (pitch < 20.0f ? 7.0f : 9.0f) * g_s, d = 0.6f * g_s;
+      text_px(px + d, py + d, bigh, (Rgba){255, 255, 255, 200}, place_str(L->place)); // a light edge
       float tw = text_px(px, py, bigh, place_col(L->place), place_str(L->place));
-      if (L->frames >= 0) {
-        char t[32];
-        snprintf(t, sizeof t, "%.2fs", (double)L->frames / 60.0);
-        text_px(px + tw + 2 * g_s, py + 3 * g_s, 4.0f * g_s, rgbf(0.2f, 0.2f, 0.2f), t);
-      } else {
-        text_px(px + tw + 2 * g_s, py + 3 * g_s, 4.0f * g_s, rgbf(0.2f, 0.2f, 0.2f), "DNF");
-      }
+      char t[32];
+      if (L->frames >= 0) snprintf(t, sizeof t, "%.2fs", (double)L->frames / 60.0);
+      else snprintf(t, sizeof t, "DNF");
+      text_px(px + tw + 2 * g_s, py + 3 * g_s, 4.0f * g_s, rgbf(0.2f, 0.2f, 0.2f), t);
     }
   }
   SDL_SetRenderDrawBlendMode(r, blend);
@@ -247,10 +252,22 @@ static bool g_click;
 static float g_click_x, g_click_y; // UI units
 static float g_mouse_x = -1, g_mouse_y = -1; // UI units
 static float g_mouse_px = -1, g_mouse_py = -1; // output px (set by ui_mouse)
+static bool g_dry;
+static bool g_clip_on;           // ui_clip: clicks and hovers only inside
+static float g_cx0, g_cy0, g_cx1, g_cy1;
+static bool g_clip_had;          // the game's own clip, put back by ui_unclip
+static SDL_Rect g_clip_old;
+static char g_tip[200];
+
+// The game's colours (its menus, build 27098912).
+#define GAME_BLUE ((Rgba){48, 162, 219, 255})
+#define GAME_GREEN ((Rgba){54, 200, 69, 255})
 
 float ui_scale(void) { return g_ui; }
 float ui_width(void) { return (float)g_ui_w / g_ui; }
 float ui_height(void) { return (float)g_ui_h / g_ui; }
+void ui_set_dry(bool dry) { g_dry = dry; }
+bool ui_dry(void) { return g_dry; }
 
 void ui_begin(SDL_Renderer *r, int out_w, int out_h, bool clicked, float click_x, float click_y) {
   g_r = r;
@@ -262,12 +279,22 @@ void ui_begin(SDL_Renderer *r, int out_w, int out_h, bool clicked, float click_x
   g_click_y = click_y / g_ui;
   g_mouse_x = g_mouse_px / g_ui;
   g_mouse_y = g_mouse_py / g_ui;
+  g_dry = false;
   SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
 }
 
-void ui_end(void) { g_click = false; }
+void ui_end(void) {
+  if (g_clip_on) ui_unclip();
+  g_click = false;
+  g_dry = false;
+}
+
+static bool in_clip(float x, float y) {
+  return !g_clip_on || (x >= g_cx0 && x < g_cx1 && y >= g_cy0 && y < g_cy1);
+}
 
 void ui_rect(float x, float y, float w, float h, Rgba c) {
+  if (g_dry || w <= 0 || h <= 0) return;
   SDL_FRect fr = {x * g_ui, y * g_ui, w * g_ui, h * g_ui};
   SDL_SetRenderDrawColor(g_r, c.r, c.g, c.b, c.a);
   SDL_RenderFillRect(g_r, &fr);
@@ -283,11 +310,17 @@ void ui_mouse(float px, float py) {
 }
 
 bool ui_hover(float x, float y, float w, float h) {
-  return g_mouse_x >= x && g_mouse_x < x + w && g_mouse_y >= y && g_mouse_y < y + h;
+  return g_mouse_x >= x && g_mouse_x < x + w && g_mouse_y >= y && g_mouse_y < y + h &&
+         in_clip(g_mouse_x, g_mouse_y);
+}
+
+static bool clicked_in(float x, float y, float w, float h) {
+  return !g_dry && g_click && g_click_x >= x && g_click_x < x + w && g_click_y >= y &&
+         g_click_y < y + h && in_clip(g_click_x, g_click_y);
 }
 
 bool ui_area(float x, float y, float w, float h) {
-  bool hit = g_click && g_click_x >= x && g_click_x < x + w && g_click_y >= y && g_click_y < y + h;
+  bool hit = clicked_in(x, y, w, h);
   if (hit) g_click = false;
   return hit;
 }
@@ -299,28 +332,190 @@ void ui_frame(float x, float y, float w, float h, float t, Rgba c) {
   ui_rect(x + w - t, y, t, h, c);
 }
 
+static float text_ui(float x, float y, float size, Rgba c, const char *s) {
+  if (g_dry) return ui_text_w(size, s);
+  return text_px(x * g_ui, y * g_ui, size * g_ui, c, s) / g_ui;
+}
+
 float ui_text(float x, float y, float size, Rgba c, const char *fmt, ...) {
   char buf[256];
   va_list ap;
   va_start(ap, fmt);
   vsnprintf(buf, sizeof buf, fmt, ap);
   va_end(ap);
-  return text_px(x * g_ui, y * g_ui, size * g_ui, c, buf) / g_ui;
+  return text_ui(x, y, size, c, buf);
+}
+
+float ui_text_shadow(float x, float y, float size, Rgba c, const char *fmt, ...) {
+  char buf[256];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(buf, sizeof buf, fmt, ap);
+  va_end(ap);
+  float d = size / 12.0f < 0.5f ? 0.5f : size / 12.0f;
+  text_ui(x + d, y + d, size, (Rgba){20, 14, 6, (uint8_t)(c.a * 0.7f)}, buf);
+  return text_ui(x, y, size, c, buf);
+}
+
+// s cut short to fit max_w, with "..": into out.
+static void fit(char *out, size_t n, float size, float max_w, const char *s) {
+  snprintf(out, n, "%s", s);
+  if (ui_text_w(size, out) <= max_w) return;
+  size_t len = strlen(out);
+  while (len > 0) {
+    out[--len] = 0;
+    while (len > 0 && out[len - 1] == ' ') out[--len] = 0;
+    char t[260];
+    snprintf(t, sizeof t, "%s..", out);
+    if (ui_text_w(size, t) <= max_w) {
+      snprintf(out, n, "%s", t);
+      return;
+    }
+  }
+  out[0] = 0;
+}
+
+float ui_text_fit(float x, float y, float size, Rgba c, float max_w, const char *fmt, ...) {
+  char buf[256], cut[260];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(buf, sizeof buf, fmt, ap);
+  va_end(ap);
+  fit(cut, sizeof cut, size, max_w, buf);
+  return text_ui(x, y, size, c, cut);
+}
+
+float ui_pill(float x, float y, Rgba bg, Rgba fg, const char *fmt, ...) {
+  char buf[64];
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(buf, sizeof buf, fmt, ap);
+  va_end(ap);
+  float w = ui_text_w(8, buf) + 6;
+  ui_rect(x, y - 1.5f, w, 11, bg);
+  text_ui(x + 3, y, 8, fg, buf);
+  return w;
+}
+
+void ui_box(float x, float y, float w, float h, Rgba edge, float band_h) {
+  ui_rect(x + 2, y + 2, w, h, (Rgba){40, 30, 10, 70}); // shadow
+  ui_rect(x, y, w, h, (Rgba){255, 253, 246, 248});
+  if (band_h > 0) ui_rect(x, y, w, band_h, edge);
+  ui_frame(x, y, w, h, 1, edge);
+}
+
+bool ui_button_style(float x, float y, float w, float h, const char *label, int style, bool on, bool enabled) {
+  bool hit = enabled && clicked_in(x, y, w, h);
+  bool hov = enabled && ui_hover(x, y, w, h);
+  Rgba face, edge, lip, fg;
+  if (!enabled) {
+    face = (Rgba){232, 230, 224, 255};
+    edge = (Rgba){210, 207, 200, 255};
+    lip = edge;
+    fg = (Rgba){165, 162, 155, 255};
+  } else if (on) {
+    face = GAME_BLUE;
+    edge = (Rgba){30, 118, 168, 255};
+    lip = (Rgba){24, 98, 142, 255};
+    fg = (Rgba){255, 255, 255, 255};
+  } else if (style == BTN_PRIMARY) {
+    face = hov ? (Rgba){225, 252, 226, 255} : (Rgba){255, 255, 255, 255};
+    edge = GAME_GREEN;
+    lip = (Rgba){32, 150, 46, 255};
+    fg = (Rgba){20, 20, 20, 255};
+  } else if (style == BTN_DANGER) {
+    face = hov ? (Rgba){255, 228, 228, 255} : (Rgba){255, 255, 255, 255};
+    edge = (Rgba){222, 84, 92, 255};
+    lip = (Rgba){178, 52, 62, 255};
+    fg = (Rgba){190, 36, 52, 255};
+  } else {
+    face = hov ? (Rgba){255, 246, 196, 255} : (Rgba){255, 255, 255, 255};
+    edge = hov ? (Rgba){205, 155, 30, 255} : (Rgba){168, 165, 158, 255};
+    lip = hov ? (Rgba){185, 135, 20, 255} : (Rgba){150, 147, 140, 255};
+    fg = (Rgba){25, 25, 25, 255};
+  }
+  if (style == BTN_TAB && !on && enabled) fg = (Rgba){90, 90, 90, 255};
+  // the face sits on a lip 2 units deep (1 under the mouse: pressed in)
+  float l = !enabled ? 0 : hov ? 1 : 2, top = y + (hov ? 1 : 0), fh = h - l - (hov ? 1 : 0);
+  if (l > 0) ui_rect(x, y + h - l, w, l, lip);
+  ui_rect(x, top, w, fh, face);
+  float t = style == BTN_PRIMARY && enabled && !on ? 2 : 1;
+  if (h >= 12) ui_frame(x, top, w, fh, t > h / 6 ? 1 : t, edge);
+  else ui_frame(x, top, w, fh, 1, edge);
+  char cut[96];
+  float size = h >= 11 ? 8 : 7; // 8: the font's own size, crisp
+  fit(cut, sizeof cut, size, w - 4, label);
+  float tw = ui_text_w(size, cut);
+  text_ui(x + (w - tw) / 2, top + (fh - size) / 2, size, fg, cut);
+  if (hit) g_click = false; // one widget per click
+  return hit;
 }
 
 bool ui_button(float x, float y, float w, float h, const char *label, bool on, bool enabled) {
-  bool hit = enabled && g_click && g_click_x >= x && g_click_x < x + w && g_click_y >= y &&
-             g_click_y < y + h;
-  bool hov = enabled && ui_hover(x, y, w, h);
-  Rgba bg = !enabled ? (Rgba){205, 205, 205, 255}
-            : on    ? (Rgba){69, 97, 232, 255}
-            : hov   ? (Rgba){255, 236, 160, 255}
-                    : (Rgba){242, 242, 242, 255};
-  Rgba fg = !enabled ? (Rgba){150, 150, 150, 255} : (on ? (Rgba){255, 255, 255, 255} : (Rgba){30, 30, 30, 255});
-  ui_rect(x, y, w, h, bg);
-  if (enabled && !on) ui_frame(x, y, w, h, 1, hov ? (Rgba){200, 150, 20, 255} : (Rgba){170, 170, 170, 255});
-  float tw = ui_text_w(8, label);
-  ui_text(x + (w - tw) / 2, y + (h - 8) / 2, 8, fg, "%s", label);
-  if (hit) g_click = false; // one widget per click
-  return hit;
+  return ui_button_style(x, y, w, h, label, BTN_NORMAL, on, enabled);
+}
+
+void ui_clip(float x, float y, float w, float h) {
+  g_clip_on = true;
+  g_cx0 = x;
+  g_cy0 = y;
+  g_cx1 = x + w;
+  g_cy1 = y + h;
+  if (g_dry) return;
+  g_clip_had = SDL_RenderClipEnabled(g_r) && SDL_GetRenderClipRect(g_r, &g_clip_old);
+  SDL_Rect cr = {(int)lrintf(x * g_ui), (int)lrintf(y * g_ui), (int)lrintf(w * g_ui), (int)lrintf(h * g_ui)};
+  SDL_SetRenderClipRect(g_r, &cr);
+}
+
+void ui_unclip(void) {
+  if (!g_clip_on) return;
+  g_clip_on = false;
+  if (g_dry) return;
+  SDL_SetRenderClipRect(g_r, g_clip_had ? &g_clip_old : NULL);
+}
+
+void ui_tooltip(const char *fmt, ...) {
+  if (g_dry) return;
+  va_list ap;
+  va_start(ap, fmt);
+  vsnprintf(g_tip, sizeof g_tip, fmt, ap);
+  va_end(ap);
+}
+
+void ui_tooltip_draw(SDL_Renderer *r, int out_w, int out_h) {
+  if (!g_tip[0]) return;
+  ui_begin(r, out_w, out_h, false, 0, 0);
+  // words into lines of at most 220 units
+  char lines[4][120];
+  int n = 0;
+  const char *p = g_tip;
+  float maxw = 0;
+  while (*p && n < 4) {
+    char line[120] = "";
+    size_t len = 0;
+    for (;;) {
+      size_t wl = strcspn(p, " ");
+      char t[120];
+      snprintf(t, sizeof t, "%s%s%.*s", line, len ? " " : "", (int)wl, p);
+      if (len && ui_text_w(8, t) > 220) break;
+      snprintf(line, sizeof line, "%s", t);
+      len = strlen(line);
+      p += wl;
+      while (*p == ' ') p++;
+      if (!*p) break;
+    }
+    snprintf(lines[n++], sizeof lines[0], "%s", line);
+    float lw = ui_text_w(8, line);
+    if (lw > maxw) maxw = lw;
+  }
+  float w = maxw + 10, h = 12.0f * (float)n + 6;
+  float x = g_mouse_x + 12, y = g_mouse_y + 14;
+  if (x + w > ui_width() - 2) x = g_mouse_x - w - 6;
+  if (y + h > ui_height() - 2) y = g_mouse_y - h - 6;
+  ui_rect(x + 2, y + 2, w, h, (Rgba){40, 30, 10, 70});
+  ui_rect(x, y, w, h, (Rgba){255, 250, 205, 250});
+  ui_frame(x, y, w, h, 1, (Rgba){185, 135, 20, 255});
+  for (int i = 0; i < n; i++) ui_text(x + 5, y + 4 + 12.0f * (float)i, 8, (Rgba){30, 30, 30, 255}, "%s", lines[i]);
+  ui_end();
+  g_tip[0] = 0;
 }

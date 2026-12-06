@@ -148,7 +148,9 @@ HMP_JOIN=192.168.1.20:47800 HMP_NAME=Carol tools/launch.sh p1              # joi
 The host's Mac must accept UDP on port 47800 (macOS may ask once). Over the internet
 without the relay, the host also forwards UDP 47800 on their router. `HMP_BIND=127.0.0.1`
 keeps a test session on one Mac. `HMP_HOST=relay` hosts through the relay and
-`HMP_JOIN=KQXB` joins a room code.
+`HMP_JOIN=KQXB` joins a room code. A host (or relay) given by name, like
+`HMP_JOIN=my.host.name:47800`, is looked up in the background, so a slow DNS does not
+freeze the game. `HMP_LOSS=20` drops 20% of the packets a copy sends, to try a bad network.
 
 Players are only heard from where they joined: the host ignores packets that claim to
 be a player from any other address, and players hear only their host. Everything
@@ -156,39 +158,64 @@ read off the network is checked (lengths, counts, names, numbers) before use.
 
 In the game, **Tab** shows or hides the multiplayer panel (or its *Hide* button; the
 small *MP* tag left when it is hidden brings it back). The panel is written in the
-game's own font and is laid out top to bottom:
+game's own font, in the style of the game's menus (flat colours, the game's blue for
+what is picked, its green for the main button). At the top, on every tab:
 
-- **What now**: one line saying what to do or wait for (*Pick a track below*,
+- your name, how you are connected (*hosting*, *joined*) and your money; how friends
+  join (the **room code**, or your address for players nearby) with **Copy**, and
+  **Leave**;
+- **What now**: a coloured note saying what to do or wait for (*Pick a track below*,
   *Putting your horses out (2 of 3)*, *Ready! Waiting for Rider to start the race*),
-  with a hint under it. With the panel hidden, the *MP* tag shows the same line.
+  with a hint under it. With the panel hidden, the *MP* tag shows the same line;
+- three tabs: **Race**, **Records** and **Options**.
+
+**Race** (the usual tab):
+
 - **I want to: Race / Watch**, then *Horses: 1 2 3 4* at the old track and *Go to:
   Old track / Race track* on the map.
 - **See the line-up**: a view of every racer's horses on their start lines, live,
   as they are put out (all players see each other's). Click a horse (or its row in
-  the panel) to inspect it: a card with the horse drawn large, its name, owner and
-  lane, its age (and the age it is too old to race at), its record in your record
-  book (races, wins, top 3, best time), where it is now, the money on it and what it
-  pays, and *Back it*. *Back to my game* (or
-  Escape) closes the line-up. The card also works during a race, smaller, at the
-  bottom right.
-- **Line-up / Race**: every horse with its colour, name, owner, state (ready,
-  coming out of the trailer, lane, place), the money on it, its **live odds** (what
-  a winning bet gets back, *2.7x*, from the pool as it stands) and a *Back* button.
-  Racers with no horse out yet, and who is watching, are listed under it.
+  the panel) to inspect it: a card with the horse drawn large on a patch of track,
+  its name, owner, age (and the age it is too old to race at), its record in your
+  record book (races, wins, top 3, best time), where it is now, the money on it and
+  what it pays, and *Back it*; **<** and **>** go through the other horses. *Back to
+  my game* (or Escape) closes the line-up. The card also works during a race,
+  smaller, at the bottom right.
+- **Line-up / Race**: every horse with its colour, name, owner, state (a coloured
+  label: ready, coming, busy; then lane and place), the money on it, its **live
+  odds** (what a winning bet gets back, *2.7x*, from the pool as it stands; hover
+  them for what that means) and a *Back* button. Racers with no horse out yet, and
+  who is watching, are listed under it.
 - **My bet**: - / + (5 at a time), +25, All. *Back* on a horse sets $5 if no amount
   is chosen yet. Under it: *If it wins now: about $16 back*.
 - The host's **Start race** (with how many racers and horses are ready) and *End
   race*.
-- **Say (T)**: a line of chat for everyone (or press T anywhere, type, Return), and
-  quick shouts: *Go go go!*, *Nice horse!*, *Rematch?*, *Ha ha!*, *Good race!*. Lines
-  show at the bottom left for a while, and over the speaker's truck on the map.
-- **Options**: *Keep horses: fed / rested / young*, *Race track entry: mod enters my
-  horse / I enter it myself*, and a test lane (racing one of the game's own horses).
-- **Records** opens the **record book**: the best horses this copy has seen race
-  (wins, top 3 places, best time, by owner and horse name, kept from one session to
-  the next in `records.txt`), the betting table (bets won, money up or down), your
-  loans with *Give back* / *Ask back* / *Take back*, and your last trades (all of
-  them in `trades.txt`).
+
+**Records** is the **record book**, in four parts: *Horses* (the best horses this
+copy has seen race: wins, top 3 places, best time, by owner and horse name, kept from
+one session to the next in `records.txt`), *Bettors* (bets won, money up or down),
+*Loans* (with *Give back* / *Ask back* / *Take back*) and *Trades* (your last trades;
+hover one for all of it; every one is in `trades.txt`).
+
+**Options**: *Keep horses: fed / rested / young*, *Race track: the mod enters it / I
+enter it myself*, and a test lane (racing one of the game's own horses). Hover a
+button for what it does.
+
+When the panel is taller than the window, its tab scrolls (mouse wheel).
+
+**Chat**: press **T** (or *Chat* on the panel or the race board) for the Say bar: type
+a line and press Return (or *Send*), or click a quick shout (*Go go go!*, *Nice
+horse!*, *Rematch?*, *Ha ha!*, *Good race!*). Lines show at the bottom of the screen
+for a while, and over the speaker's truck on the map. A line is sent again until every
+player has it, so a dropped packet does not lose it (loan calls work the same way).
+
+**Notices** pop up at the top of the screen for a few seconds: players joining and
+leaving, a race starting, who won, and anything that went wrong.
+
+**Typing** in the mod's boxes (name, join code, chat) takes any keyboard layout.
+Cmd+V (or Ctrl+V) pastes, Cmd+A selects all, Cmd+Backspace clears. **Escape** closes
+the mod's topmost box (the trade box, then the horse card, then the line-up or race
+view); with none open, the game gets it as usual.
 
 **On the map** you see the other players' trucks where they are, facing the way
 they drive, with a label: their name, and *driving*, *stopped*, *at the Old track,
@@ -208,7 +235,8 @@ you give:
   other kind the game lets you carry), up to 4 per trade. Hover a button to see its
   kind and age.
 
-Each animal you pick can be **given** or **lent** (*give / lend* under the buttons).
+Each animal you pick can be **given** or **lent** (*GIVE* in amber / *LEND* in teal
+under the buttons; their side shows *GIVEN* or *LENT TO YOU* the same way).
 A lent animal goes to the other player like a given one, but it is a loan: they can
 breed from it, race it and so on, and then *Give back* in their record book sends it
 home. You can *Ask back* (their mod sends it back as soon as it is in their trailer).
@@ -277,6 +305,10 @@ How racing works:
   the whole pool. If no horse finished, the horse that got furthest wins. Shares are
   whole dollars; the dollars left by rounding go to the largest fractions, so the
   whole pool is always paid out.
+- During the race a small **race board** at the top left shows every horse's
+  progress (the ones off screen too; yours ringed in gold), your bet and *Chat*. Your
+  own horses' name tags are tinted blue on the track, and the horse you bet on has a
+  gold *$* by its name.
 - **Back to my game** (top right of the race screen, or Escape) leaves the race or
   its results for your own game, at any time; *Watch the race* / *See the results* in
   the panel goes back to it.
@@ -298,7 +330,7 @@ The same actions as commands (`tools/cmd.sh` or `HMP_SCRIPT`): `mp host [PORT]`,
 game's horse in that lane), `mp horses N` (old track: horses to put out), `mp watch`,
 `mp bet NAME AMOUNT` (or `NAME#2` for a racer's second horse), `mp bet none`, `mp start`,
 `mp end`, `mp go track|old`, `mp autoenter 0|1`, `mp leave`, `mp relay HOST:PORT|none`,
-`mp say TEXT`, `mp type TEXT|enter` (keys into the focused text box), `mp panel 0|1`, `mp lineup 0|1`, `mp view 0|1` (the race view on or off), `mp pick N` (inspect
+`mp say TEXT`, `mp chat` (open the Say bar), `mp type TEXT|enter|escape|backspace|paste|selectall` (into the focused text box), `mp esc` (the Escape key), `mp move X Y`, `mp wheel DY`, `mp tab race|records|options [horses|bettors|loans|trades]`, `mp panel 0|1`, `mp lineup 0|1`, `mp view 0|1` (the race view on or off), `mp pick N` (inspect
 horse N on screen, 0 none), `mp options 0|1`. Trading: `mp trade NAME` (ask),
 `mp trade none`, `mp yes`, `mp no`, `mp offer CASH LASSOS`, `mp item I N` (offer N of
 tool I: 0 lasso, 1 shovel, 2 gun shots, 3 fence, 4 balloon), `mp give N` (offer, or not,
@@ -328,10 +360,13 @@ and UBSan; no game or SDL needed, and CI runs them on every push.
   the same place on every map as far as we know, but this is not yet checked.
 - When racing one of the game's horses, the *Win?* bet the mod makes on that lane
   is paid or lost in your game as usual.
-- Each racer sends about 1 to 1.3 KB per pose, 30 times a second, and the host
-  passes every pose on to every other player. The session state goes out ten times a
-  second, about 580 bytes for two players and 230 more for each other player: over 4
-  players it is bigger than one packet, which some networks drop.
+- Each racing horse sends a pose of about 550 bytes (a plain horse) to 800 (a big
+  spotted one), 30 times a second, and the host passes every pose on to every other
+  player: about 17 to 25 KB a second for each horse, to each player.
+- The session state goes out ten times a second. Each player's details travel as the
+  changes since a copy both sides keep (sent whole when it changes a lot, every few
+  seconds and when someone joins): about 370 bytes for three players, under 500 for
+  eight racing.
 - At most 8 players and 8 horses per race (a racer can race up to 4, at the old
   track). The game's cloth font has the numbers 1 to 5; lanes 6 to 8 get theirs in
   the game's UI font.
@@ -374,8 +409,8 @@ in their own lane. Each horse is told apart by the game's own object for it.
 | `src/session.c` | hosting, joining, the relay, the roster, clock pings, receiving, animals on their way (parcels) |
 | `src/trade.c` | trades: offers, the handshake, the trade box, loans (`loans.dat`), the trade history (`trades.txt`) |
 | `src/records.c` | the record book (`records.txt`), stakes and odds, how the pool is split |
-| `src/panel.c` | the panel, the race and line-up view, chat, the Records box, which box a click goes to |
-| `src/view.c` | draws the shared race and the panel |
+| `src/panel.c` | the panel and its tabs, the race and line-up view, the race board, chat, notices, typing, which box a click or key goes to |
+| `src/view.c` | draws the shared race, and the UI toolkit (boxes, buttons, labels, text cut to fit, clipping, tooltips) |
 | `src/font.c` | the game's UI font: draws the mod's text and reads the game's name labels |
 | `src/map.c` | the other players' trucks on the map |
 | `src/cargo.c` | what is inside the truck: the trailer's animals and the tools, packing and rebuilding animals |
@@ -531,3 +566,9 @@ them, so a later milestone will find them by matching code patterns instead.
 3½. **Playing together** (working): room codes through the relay, joining from the
    panel, chat, the record book and odds, the Paddock entry, the double-click launcher.
 4. Optional: ranch visits.
+
+## License
+
+The mod's own code is under the MIT License (see `LICENSE`). It covers only this
+repository: Horsey Game itself, its binary and its art belong to its makers and
+are not included or licensed here. You need your own copy of the game.

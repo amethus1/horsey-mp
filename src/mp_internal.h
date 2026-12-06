@@ -20,6 +20,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <ctype.h>
 
 #define COUNTDOWN_MS 5000
 #define RESULTS_MS 15000
@@ -157,6 +158,10 @@ void cfg_save(void);
 bool start_host(int port);
 bool start_join(const char *addr);
 void leave_session(const char *why);
+void session_tick(void); // once a frame in a session
+// A message that must arrive (proto.h, SureHdr): to one player, or to = 0 everyone.
+void send_sure(uint32_t to, int type, const void *body, size_t len);
+void sure_tick(void); // once a frame: send again what has not been answered
 
 // ---------------------------------------------------------------- mp.c
 // this player, the host's race, travel, the line-up and race entries
@@ -220,6 +225,7 @@ extern int g_nhist;
 void hist_load(void);
 void trade_update(void);
 void draw_trade(SDL_Renderer *r, bool click);
+bool trade_escape(void);
 
 // ---------------------------------------------------------------- records.c
 // the payout split, stakes and odds, the record book
@@ -254,9 +260,11 @@ extern uint32_t g_hide_race;
 extern bool g_sel;
 extern uint32_t g_sel_id;
 extern int g_sel_h;
-extern bool g_options;
+enum { TAB_RACE, TAB_RECORDS, TAB_OPTIONS };
+extern int g_tab, g_rec_tab;
 extern float g_mouse_x, g_mouse_y;
 void chat_send(const char *text);
+void chat_open(void);
 void on_chat(const Hdr *h, const uint8_t *body, int len);
 const char *chat_recent(uint32_t id);
 float separator(float x, float y, float w);

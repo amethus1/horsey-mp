@@ -9,12 +9,17 @@
 
 #include "test.h"
 
-static uint8_t g_wire[sizeof(State) + 256];
+static uint8_t g_wire[8192];
 
 // ---------------------------------------------------------------- state on the wire
 
+// The room the packer asks for, and what a packet with every Info whole (no bases) takes.
 static int wire_size(int n) {
-  return (int)offsetof(State, p) + n * (int)(sizeof(Info) + 4) + 1 + TRADES * (int)(1 + sizeof(Trade));
+  return (int)offsetof(State, p) + n * (int)(6 + sizeof(Info) + 1 + 96 + 4) + 1 + TRADES * (int)(1 + sizeof(Trade));
+}
+#define WHOLE_PLAYER ((int)(7 + sizeof(Info) + 4)) // id, how, base no, Info, no changes; payout
+static int whole_size(int n, int trades) {
+  return (int)offsetof(State, p) + n * WHOLE_PLAYER + 1 + trades * (int)(1 + sizeof(Trade));
 }
 
 // A state of random bytes with n players and some trades under way.
@@ -42,12 +47,12 @@ static void test_state_round_trip(void) {
     random_state(&s, n);
     if (it == 0)
       for (int i = 0; i < TRADES; i++) s.trade[i].status = TR_FREE;
-    int len = state_pack(&s, g_wire, (int)sizeof g_wire);
+    int len = state_pack(&s, NULL, 0, g_wire, (int)sizeof g_wire);
     int trades = 0;
     for (int i = 0; i < TRADES; i++) trades += s.trade[i].status != TR_FREE;
-    bad += len != (int)offsetof(State, p) + n * (int)(sizeof(Info) + 4) + 1 + trades * (int)(1 + sizeof(Trade));
+    bad += len != whole_size(n, trades);
     t_fill(&out, sizeof out);
-    bad += !state_unpack(g_wire, len, &out);
+    bad += !state_unpack(g_wire, len, &out, NULL);
     expected_state(&s, &e);
     bad += memcmp(&out, &e, sizeof out) != 0;
   }
@@ -56,18 +61,92 @@ static void test_state_round_trip(void) {
   random_state(&s, 2);
   for (int i = 0; i < TRADES; i++) s.trade[i].status = TR_FREE;
   s.trade[0].status = TR_OPEN;
-  CHECK(state_pack(&s, g_wire, (int)sizeof g_wire) <= 1200);
+  CHECK(state_pack(&s, NULL, 0, g_wire, (int)sizeof g_wire) <= 1200);
+}
+
+// A player's Info as the host sees it at step t: mostly still, racing now and then.
+static void player_at(Info *p, int i, int t) {
+  memset(p, 0, sizeof *p);
+  p->id = 100 + (uint32_t)i;
+  snprintf(p->name, sizeof p->name, "Player %d", i);
+  p->racer = 1;
+  p->nh = 1;
+  p->money = 1000 + i * 10 + t / 50;
+  snprintf(p->hname[0], sizeof p->hname[0], "Horse %d", i);
+  p->progress[0] = (float)t * 0.004f * (float)(i + 1);
+  p->fin_frames[0] = -1;
+  if (t % 97 == i) p->offer.cash = t; // a bigger change now and then
+}
+
+// The host packs with bases, the client unpacks with its own: it sees what the host
+// has, packets stay small, and lost packets and newcomers catch up.
+static void test_state_bases(void) {
+  static State host, cl, late;
+  static Bases tx, rx, rx_late;
+  memset(&tx, 0, sizeof tx);
+  memset(&rx, 0, sizeof rx);
+  memset(&rx_late, 0, sizeof rx_late);
+  memset(&cl, 0, sizeof cl);
+  memset(&late, 0, sizeof late);
+  memset(&host, 0, sizeof host);
+  int bad = 0, big = 0, lost = 0, behind = 0, late_ok_at = -1;
+  int64_t now = 1000000;
+  for (int t = 0; t < 600; t++, now += 100) {
+    host.n = MP_MAX;
+    host.race_id = 7;
+    host.phase = PH_RACING;
+    for (int i = 0; i < MP_MAX; i++) player_at(&host.p[i], i, t);
+    int len = state_pack(&host, &tx, now, g_wire, (int)sizeof g_wire);
+    if (len <= 0) {
+      bad++;
+      continue;
+    }
+    if (t > 30 && len > 1200) big++;
+    // lose a fifth of the packets for a while
+    bool drop = t >= 200 && t < 300 && t_below(5) == 0;
+    lost += drop;
+    if (!drop) bad += !state_unpack(g_wire, len, &cl, &rx);
+    if (t >= 400) { // a newcomer: the host sees them in its roster from now on
+      if (t == 400) memset(tx.ids, 0, sizeof tx.ids);
+      bad += !state_unpack(g_wire, len, &late, &rx_late);
+      if (late_ok_at < 0 && late.n == MP_MAX && !memcmp(late.p, host.p, sizeof host.p)) late_ok_at = t;
+    }
+    // after the lossy stretch, the client is never behind for long
+    if (t > 50 && !drop) {
+      bool same = cl.n == host.n && !memcmp(cl.p, host.p, sizeof(Info) * MP_MAX);
+      if (!same && (t < 200 || t >= 340)) behind++;
+    }
+  }
+  CHECK_EQ_INT(bad, 0);
+  CHECK_EQ_INT(big, 0);
+  CHECK(lost > 5);
+  CHECK_EQ_INT(behind, 0);
+  CHECK(late_ok_at >= 400 && late_ok_at <= 404);
+  // eight racing players, once everyone has the bases: well under one packet
+  for (int i = 0; i < MP_MAX; i++) player_at(&host.p[i], i, 700);
+  int len = state_pack(&host, &tx, now, g_wire, (int)sizeof g_wire);
+  CHECK(len > 0 && len < 500);
+  // a damaged delta is refused and changes nothing
+  static State keep;
+  static Bases keep_rx;
+  keep = cl;
+  keep_rx = rx;
+  int head = (int)offsetof(State, p);
+  CHECK_EQ_INT(g_wire[head + 4], 1); // INFO_DELTA
+  g_wire[head + 6] = 255; // runs
+  CHECK(!state_unpack(g_wire, len, &cl, &rx));
+  CHECK(!memcmp(&keep, &cl, sizeof cl) && !memcmp(&keep_rx, &rx, sizeof rx));
 }
 
 static void test_state_short_buffers(void) {
   static State s, out, keep;
   random_state(&s, 3);
   // the packer wants room for every trade, under way or not
-  CHECK_EQ_INT(state_pack(&s, g_wire, wire_size(3) - 1), -1);
-  CHECK_EQ_INT(state_pack(&s, g_wire, 0), -1);
+  CHECK_EQ_INT(state_pack(&s, NULL, 0, g_wire, wire_size(3) - 1), -1);
+  CHECK_EQ_INT(state_pack(&s, NULL, 0, g_wire, 0), -1);
   for (int i = 0; i < TRADES; i++) s.trade[i].status = TR_ASKED;
-  int len = state_pack(&s, g_wire, wire_size(3));
-  CHECK_EQ_INT(len, wire_size(3));
+  int len = state_pack(&s, NULL, 0, g_wire, wire_size(3));
+  CHECK_EQ_INT(len, whole_size(3, TRADES));
   // every cut is refused, and so is one byte too many; a refusal leaves s alone
   t_fill(&keep, sizeof keep);
   int bad = 0;
@@ -77,12 +156,12 @@ static void test_state_short_buffers(void) {
     memcpy(cut, g_wire, (size_t)(n <= len ? n : len));
     cut[n < len ? n : len] = 0;
     out = keep;
-    bad += state_unpack(cut, n, &out);
+    bad += state_unpack(cut, n, &out, NULL);
     bad += memcmp(&out, &keep, sizeof out) != 0;
     free(cut);
   }
   CHECK_EQ_INT(bad, 0);
-  CHECK(state_unpack(g_wire, len, &out));
+  CHECK(state_unpack(g_wire, len, &out, NULL));
 }
 
 static void test_state_bad_counts(void) {
@@ -90,14 +169,14 @@ static void test_state_bad_counts(void) {
   random_state(&s, 2);
   for (int i = 0; i < TRADES; i++) s.trade[i].status = TR_FREE;
   s.trade[1].status = TR_OPEN;
-  int len = state_pack(&s, g_wire, (int)sizeof g_wire);
-  CHECK(state_unpack(g_wire, len, &out));
+  int len = state_pack(&s, NULL, 0, g_wire, (int)sizeof g_wire);
+  CHECK(state_unpack(g_wire, len, &out, NULL));
   int n_at = (int)offsetof(State, n);
-  int count_at = (int)offsetof(State, p) + 2 * (int)(sizeof(Info) + 4);
+  int count_at = (int)offsetof(State, p) + 2 * WHOLE_PLAYER;
   // more players than there is room for
   for (int n = 0; n < 256; n++) {
     g_wire[n_at] = (uint8_t)n;
-    bool ok = state_unpack(g_wire, len, &out);
+    bool ok = state_unpack(g_wire, len, &out, NULL);
     CHECK(!ok || n == 2);
   }
   g_wire[n_at] = 2;
@@ -108,7 +187,7 @@ static void test_state_bad_counts(void) {
     uint8_t *big = calloc(1, (size_t)bytes);
     memcpy(big, g_wire, offsetof(State, p));
     big[n_at] = (uint8_t)many[m];
-    CHECK(!state_unpack(big, bytes, &out)); // no trades: the count byte is the last, 0
+    CHECK(!state_unpack(big, bytes, &out, NULL)); // no trades: the count byte is the last, 0
     free(big);
   }
   // trade counts and slots
@@ -116,12 +195,12 @@ static void test_state_bad_counts(void) {
   CHECK_EQ_INT(g_wire[count_at + 1], 1);
   for (int slot = 0; slot < 256; slot++) {
     g_wire[count_at + 1] = (uint8_t)slot;
-    CHECK(state_unpack(g_wire, len, &out) == (slot < TRADES));
+    CHECK(state_unpack(g_wire, len, &out, NULL) == (slot < TRADES));
   }
   g_wire[count_at + 1] = 1;
   for (int c = 0; c < 256; c++) {
     g_wire[count_at] = (uint8_t)c;
-    CHECK(state_unpack(g_wire, len, &out) == (c == 1));
+    CHECK(state_unpack(g_wire, len, &out, NULL) == (c == 1));
   }
   // a big count with the bytes for it is still refused past TRADES
   static uint8_t big[sizeof(State) + 4096];
@@ -131,7 +210,7 @@ static void test_state_bad_counts(void) {
     big[count_at + 1 + k * (1 + (int)sizeof(Trade))] = (uint8_t)(k % TRADES);
     memset(big + count_at + 2 + k * (1 + (int)sizeof(Trade)), 0, sizeof(Trade));
   }
-  CHECK(!state_unpack(big, count_at + 1 + (TRADES + 1) * (1 + (int)sizeof(Trade)), &out));
+  CHECK(!state_unpack(big, count_at + 1 + (TRADES + 1) * (1 + (int)sizeof(Trade)), &out, NULL));
 }
 
 // What info_clean and state_clean promise the rest of the mod.
@@ -476,13 +555,31 @@ static void test_payout(void) {
 
 static void fuzz_state(void) {
   static State s, out;
+  static Bases tx, rx, rx0;
   random_state(&s, 3);
-  static uint8_t good[sizeof g_wire];
-  int glen = state_pack(&s, good, (int)sizeof good);
+  static uint8_t good[sizeof g_wire], delta[sizeof g_wire];
+  int glen = state_pack(&s, NULL, 0, good, (int)sizeof good);
+  // a packet of changes since bases the receiver has (rx0)
+  memset(&tx, 0, sizeof tx);
+  memset(&rx0, 0, sizeof rx0);
+  int dlen = state_pack(&s, &tx, 1000, delta, (int)sizeof delta);
+  state_unpack(delta, dlen, &out, &rx0);
+  dlen = state_pack(&s, &tx, 1100, delta, (int)sizeof delta);
+  state_unpack(delta, dlen, &out, &rx0);
+  for (int i = 0; i < 3; i++) s.p[i].progress[0] += 1;
+  dlen = state_pack(&s, &tx, 1200, delta, (int)sizeof delta);
+  CHECK_EQ_INT(delta[offsetof(State, p) + 4], 1); // INFO_DELTA
   int n = t_fuzz_iters(), accepted = 0, insane = 0;
   for (int it = 0; it < n; it++) {
     int len;
-    if (it % 2) {
+    rx = rx0;
+    if (it % 4 == 3) {
+      len = dlen;
+      memcpy(g_wire, delta, (size_t)len);
+      int flips = 1 + (int)t_below(8);
+      for (int k = 0; k < flips; k++) g_wire[t_below((uint32_t)len)] = (uint8_t)t_rand();
+      if (t_below(8) == 0) len = (int)t_below((uint32_t)len + 1);
+    } else if (it % 2) {
       len = glen;
       memcpy(g_wire, good, (size_t)len);
       int flips = 1 + (int)t_below(16);
@@ -494,7 +591,7 @@ static void fuzz_state(void) {
     }
     uint8_t *copy = malloc((size_t)(len ? len : 1));
     memcpy(copy, g_wire, (size_t)len);
-    if (state_unpack(copy, len, &out)) {
+    if (state_unpack(copy, len, &out, it % 4 == 3 ? &rx : NULL)) {
       accepted++;
       state_clean(&out);
       insane += !state_ok(&out);
@@ -519,7 +616,7 @@ static void fuzz_receive(void) {
   int pose_len = (int)sizeof ph + pose_encode(&pose, pose_body + sizeof ph, (int)(sizeof pose_body - sizeof ph));
   static State s;
   random_state(&s, 2);
-  int state_len = state_pack(&s, state_body, (int)sizeof state_body);
+  int state_len = state_pack(&s, NULL, 0, state_body, (int)sizeof state_body);
 
   const uint32_t me = 1;
   g_me.id = me;
@@ -542,7 +639,7 @@ static void fuzz_receive(void) {
         }
     }
     uint32_t from = 2 + t_below(3);
-    int type = 1 + (int)t_below(PK_LOAN + 1);
+    int type = 1 + (int)t_below(PK_ACK + 1);
     Hdr h = {MAGIC, (uint8_t)type, PROTO_VERSION, 0, from, (uint32_t)it};
     memcpy(pk, &h, sizeof h);
     uint8_t *body = pk + sizeof h;
@@ -550,10 +647,14 @@ static void fuzz_receive(void) {
     switch (t_below(4)) {
     case 0: // the right size for its type, noise inside
       len = type == PK_INFO ? (int)sizeof(Info) : type == PK_PING || type == PK_PONG ? (int)sizeof(Ping)
-            : type == PK_CHAT ? CHAT_LEN : (int)t_below(64);
+            : type == PK_CHAT ? (int)sizeof(SureHdr) + CHAT_LEN : type == PK_ACK ? (int)sizeof(SureHdr)
+            : (int)t_below(64);
       t_fill(body, (size_t)len);
       if (type == PK_INFO) memcpy(body + offsetof(Info, id), &from, 4);
-      if ((type == PK_ANIMAL || type == PK_GOT || type == PK_LOAN) && len >= 4) memcpy(body, &me, 4);
+      if ((type == PK_ANIMAL || type == PK_GOT || type == PK_LOAN || type == PK_ACK || type == PK_CHAT) && len >= 4) {
+        uint32_t to = type == PK_CHAT && t_below(2) ? 0 : me;
+        memcpy(body, &to, 4);
+      }
       break;
     case 1: // a damaged pose
       len = pose_len;
@@ -586,6 +687,7 @@ void test_mp(void) {
   test_state_round_trip();
   test_state_short_buffers();
   test_state_bad_counts();
+  test_state_bases();
   test_clean();
   test_offer_checked();
   test_trade_hash();

@@ -50,6 +50,16 @@ bool SDL_RenderGeometryRaw(SDL_Renderer *r, SDL_Texture *t, const float *xy, int
 bool SDL_SetRenderDrawBlendMode(SDL_Renderer *r, SDL_BlendMode m) { return true; }
 bool SDL_SetRenderDrawColor(SDL_Renderer *r, Uint8 cr, Uint8 cg, Uint8 cb, Uint8 ca) { return true; }
 bool SDL_SetRenderScale(SDL_Renderer *r, float sx, float sy) { return true; }
+bool SDL_SetRenderClipRect(SDL_Renderer *r, const SDL_Rect *rect) { return true; }
+bool SDL_GetRenderClipRect(SDL_Renderer *r, SDL_Rect *rect) { return false; }
+bool SDL_RenderClipEnabled(SDL_Renderer *r) { return false; }
+SDL_Window *SDL_GetRenderWindow(SDL_Renderer *r) { return NULL; }
+bool SDL_StartTextInput(SDL_Window *w) { return true; }
+bool SDL_StopTextInput(SDL_Window *w) { return true; }
+bool SDL_TextInputActive(SDL_Window *w) { return false; }
+bool SDL_SetClipboardText(const char *text) { return true; }
+char *SDL_GetClipboardText(void) { return NULL; }
+void SDL_free(void *mem) { free(mem); }
 
 // ---- hook.c
 void hmp_log(const char *fmt, ...) {
@@ -81,6 +91,8 @@ const char *hmp_home(void) {
 }
 uint64_t hmp_frame(void) { return 0; }
 uintptr_t hmp_game_base(void) { return 0; }
+bool game_build_known(void) { return false; }
+uint64_t hmp_game_rbx_at(uint32_t ra) { return 0; }
 int hmp_game_frames(uint32_t *out, uintptr_t *fp, int max) { return 0; }
 uint64_t hmp_tex_hash(const SDL_Texture *t) { return 0; }
 SDL_Texture *hmp_tex_by_hash(uint64_t hash) { return NULL; }
@@ -108,10 +120,11 @@ void t_net_push(const void *data, int len) {
 
 bool net_open(const char *bind_host, int port) { return true; }
 int net_port(void) { return 47800; }
-bool net_resolve(const char *host_port, NetAddr *out) {
+bool net_lookup_start(const char *host_port) { return true; }
+int net_lookup_poll(NetAddr *out) {
   out->ip = t_net_from_ip;
   out->port = t_net_from_port;
-  return true;
+  return NET_LOOKUP_OK;
 }
 void net_addr_str(const NetAddr *a, char *out, size_t n) { snprintf(out, n, "test"); }
 void net_send(const NetAddr *to, const void *data, size_t len) { t_net_sent++; }
