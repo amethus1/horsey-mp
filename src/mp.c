@@ -380,7 +380,7 @@ static int64_t g_travel_ms; // when to drive in
 
 void travel_start(int i) {
   uint64_t a;
-  if (!cargo_ok() || !scan_resolve("Crispr+1202e8,2f8,28", &a)) {
+  if (!cargo_ok() || !scan_resolve(PATH_TRUCK_XY, &a)) {
     note("could not find your truck");
     return;
   }

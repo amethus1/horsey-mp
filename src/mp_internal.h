@@ -6,6 +6,7 @@
 
 #include "hmp.h"
 #include "cargo.h"
+#include "game.h"
 #include "map.h"
 #include "net.h"
 #include "plat.h"
@@ -29,7 +30,7 @@
                               // track in that time; a horse that falls can get up again)
 #define RACE_MAX_MS 180000
 #define DROP_MS 8000 // a player not heard from for this long has left
-#define MONEY_PATH "Crispr+1202e8,314"
+#define MONEY_PATH PATH_MONEY // game.h
 
 void hmp_click_world(float wx, float wy); // hook.c: click at game world coordinates
 void hmp_drag_world(float x1, float y1, float x2, float y2); // hook.c: hover, then drag

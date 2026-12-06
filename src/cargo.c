@@ -21,6 +21,7 @@
 // and has the game build a new animal from them, then gives it a record of its own.
 #include "cargo.h"
 
+#include "game.h"
 #include "hmp.h"
 
 #include <stdio.h>
@@ -29,7 +30,6 @@
 
 uintptr_t hmp_game_base(void); // hook.c
 
-#define G_GAME 0x1202e8
 #define G_TRAILER 0x11f2c8
 #define G_REGISTRY 0x126658
 #define G_STREAM 0x11f2d0 // begin, end, cap, start, position: five words in a row
@@ -77,8 +77,13 @@ static const struct {
 
 __attribute__((unused)) static int g_ok = -1;
 
+// cargo_ok: the game object (money, the truck, its position) is where game.h says.
+// calls_ok: the game's own functions above can be called (animals, tools): worked
+// out for the Mac build only so far.
 bool cargo_ok(void) {
-#if !defined(__aarch64__)
+#if defined(_WIN32)
+  return game_build_known();
+#elif !defined(__aarch64__)
   return false;
 #else
   if (g_ok >= 0) return g_ok == 1;
@@ -93,6 +98,14 @@ bool cargo_ok(void) {
     }
   }
   return g_ok == 1;
+#endif
+}
+
+static bool calls_ok(void) {
+#if defined(__aarch64__)
+  return cargo_ok();
+#else
+  return false;
 #endif
 }
 
@@ -169,7 +182,7 @@ static void animal_name(uint64_t a, char *out, size_t n) {
 }
 
 int cargo_list(CargoAnimal *out, int max) {
-  if (!cargo_ok()) return 0;
+  if (!calls_ok()) return 0;
   uint64_t a[CARGO_MAX * 2];
   if (max > CARGO_MAX * 2) max = CARGO_MAX * 2;
   int n = trailer_animals(a, max, NULL);
@@ -202,8 +215,8 @@ const char *cargo_item_name(int i, int n) {
 }
 
 static uint64_t item_slot(int i) {
-  uint64_t g = rd64(at(G_GAME));
-  return g && i >= 0 && i < ITEMS ? g + 0x328 + 8 * (uint64_t)(i + 1) : 0;
+  uint64_t g = calls_ok() ? rd64(at(GAME_G)) : 0; // changing a tool needs F_TOOLBAR
+  return g && i >= 0 && i < ITEMS ? g + GAME_SLOTS + 8 * (uint64_t)(i + 1) : 0;
 }
 
 int cargo_item_get(int i) {
@@ -219,8 +232,8 @@ int cargo_item_get(int i) {
 // The game builds its tool bar from the slots when a scene starts; rebuild it now,
 // as the game itself does after buying or using a tool.
 static void toolbar_refresh(void) {
-  uint64_t g = rd64(at(G_GAME));
-  if (g && cargo_ok()) ((void (*)(uint64_t))at(F_TOOLBAR))(g);
+  uint64_t g = rd64(at(GAME_G));
+  if (g && calls_ok()) ((void (*)(uint64_t))at(F_TOOLBAR))(g);
 }
 
 bool cargo_item_add(int i, int delta) {
@@ -261,7 +274,7 @@ typedef void (*PushFn)(void *vec, void *const *value);
 enum { SCRATCH = 1 << 16 };
 
 int cargo_pack(uint32_t key, uint8_t *buf, int cap) {
-  if (!cargo_ok() || cap < (int)sizeof(PackHdr)) return -1;
+  if (!calls_ok() || cap < (int)sizeof(PackHdr)) return -1;
   uint64_t a = find_animal(key);
   if (!a) return -1;
   PackHdr h;
@@ -300,7 +313,7 @@ int cargo_pack(uint32_t key, uint8_t *buf, int cap) {
 
 bool cargo_remove(uint32_t key) {
   uint64_t t, a[4096];
-  int n = cargo_ok() ? trailer_animals(a, 4096, &t) : -1;
+  int n = calls_ok() ? trailer_animals(a, 4096, &t) : -1;
   int i = 0;
   while (i < n && !(a[i] && key_of(a[i]) == key)) i++;
   if (n <= 0 || i >= n) return false;
@@ -326,7 +339,7 @@ bool cargo_remove(uint32_t key) {
 bool cargo_unpack(const uint8_t *buf, int len, char name[16]) {
   PackHdr h;
   if (name) name[0] = 0;
-  if (!cargo_ok() || len < (int)sizeof h) return false;
+  if (!calls_ok() || len < (int)sizeof h) return false;
   memcpy(&h, buf, sizeof h);
   if (h.magic != PACK_MAGIC || (int)sizeof h + h.len != len || !h.len) return false;
   h.name[sizeof h.name - 1] = 0;

@@ -28,6 +28,7 @@
 //   and the scanner's scan / peek / watch / unwatch (src/scan.c)
 // Mouse coordinates are window coordinates, the same as a screenshot's pixels.
 #include "hmp.h"
+#include "game.h"
 #include "mp.h"
 #include "map.h"
 #include "plat.h"
@@ -111,6 +112,9 @@ void hmp_log(const char *fmt, ...) {
   vfprintf(g_log, fmt, ap);
   va_end(ap);
   fputc('\n', g_log);
+#ifdef _WIN32
+  fflush(g_log); // the Windows C library has no line buffering (_IOLBF is full buffering)
+#endif
 }
 
 const char *hmp_home(void) { return g_home; }
@@ -796,6 +800,27 @@ static void game_text_range(void) {
 uintptr_t hmp_game_base(void) {
   if (!g_game_hi) game_text_range();
   return g_game_base;
+}
+
+bool game_build_known(void) {
+#ifdef _WIN32
+  // Horsey.exe of Steam build 27098912
+  static int known = -1;
+  if (known < 0) {
+    const uint8_t *h = (const uint8_t *)hmp_game_base();
+    if (!h) return false;
+    const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS *)(h + ((const IMAGE_DOS_HEADER *)h)->e_lfanew);
+    known = nt->FileHeader.TimeDateStamp == 0x6b10895f && nt->OptionalHeader.SizeOfImage == 0x4b4000;
+    if (!known)
+      hmp_log("game: Horsey.exe is not the build the mod knows (stamp %08lx, size %lx): "
+              "money, trucks and racing are off",
+              (unsigned long)nt->FileHeader.TimeDateStamp,
+              (unsigned long)nt->OptionalHeader.SizeOfImage);
+  }
+  return known == 1;
+#else
+  return true;
+#endif
 }
 
 // Up to max return addresses inside the game, innermost first, as image offsets,
