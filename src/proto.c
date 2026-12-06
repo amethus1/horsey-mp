@@ -9,8 +9,10 @@
 //     INFO_SAME   nothing: the receiver keeps what it has (no base could be sent yet)
 // and the whole packet is
 //   [State up to p] [n x player] [n x payout] [u8 count] [count x (u8 slot, Trade)]
-// Eight players racing fit in well under one network packet (about 1200 bytes travel
-// whole on any path).
+// With bases the packet never passes STATE_MAX (proto.h): the players are taken in
+// turn, a different one first each time; whoever has no base to build on gets theirs
+// whole, then everyone else their changes, and with room left the bases due again
+// go whole too. A player who does not fit this time is INFO_SAME and goes first next.
 enum { INFO_WHOLE = 0, INFO_DELTA, INFO_SAME };
 #define DELTA_MAX 96   // more changed bytes than this: a new base instead
 #define WHOLE_PER_PACKET 3 // at most this many whole Infos in one packet
@@ -74,8 +76,17 @@ static void bases_keep(Bases *bs, const Info *p, int n) {
 
 int state_pack(const State *s, Bases *bs, int64_t now, uint8_t *out, int cap) {
   int n = s->n > MP_MAX ? MP_MAX : s->n, len = (int)offsetof(State, p);
-  int need = len + n * (player_max() + 4) + 1 + TRADES * (int)(1 + sizeof(Trade));
-  if (need > cap) return -1;
+  int ntrades = 0;
+  for (int i = 0; i < TRADES; i++) ntrades += s->trade[i].status != TR_FREE;
+  int fixed = len + n * (6 + 4) + 1 + ntrades * (int)(1 + sizeof(Trade)); // all but the Infos
+  if (!bs) {
+    int need = len + n * (player_max() + 4) + 1 + TRADES * (int)(1 + sizeof(Trade));
+    if (need > cap) return -1;
+  } else {
+    if (cap > STATE_MAX) cap = STATE_MAX;
+    if (fixed > cap) return -1;
+  }
+  int room = cap - fixed; // for the Infos and their changes
   memcpy(out, s, (size_t)len);
   if (bs) {
     bases_keep(bs, s->p, n);
@@ -92,37 +103,57 @@ int state_pack(const State *s, Bases *bs, int64_t now, uint8_t *out, int cap) {
       if (b) b->renew = now; // (a newcomer's own base is made below)
     }
   }
-  // what each player gets: new bases first (at most WHOLE_PER_PACKET whole Infos in all),
-  // then the second sending of recent ones, then changes
-  int whole_left = WHOLE_PER_PACKET, how[MP_MAX], dsize[MP_MAX];
+  // what each player gets (see the top of the file)
+  const int whole = (int)sizeof(Info);
+  int whole_left = WHOLE_PER_PACKET, how[MP_MAX], dsize[MP_MAX], order[MP_MAX];
   InfoBase *base[MP_MAX];
+  int first = bs && n ? bs->turn++ % n : 0;
+  for (int j = 0; j < n; j++) order[j] = (first + j) % n;
   for (int i = 0; i < n; i++) {
-    const Info *p = &s->p[i];
-    InfoBase *b = base[i] = bs ? base_for(bs, p->id, true) : NULL;
-    how[i] = -1;
-    dsize[i] = b && b->info.id ? delta_write(p, &b->info, NULL) : 1 << 30;
-    if (b && whole_left > 0 && (dsize[i] > 1 + DELTA_MAX || now >= b->renew)) {
-      b->no++; // a new base
-      b->info = *p;
-      b->fulls = 1; // and once more, in case this one is lost
-      b->renew = now + BASE_RENEW_MS + (int64_t)(i * 397 % 1000); // not all at once
-      dsize[i] = 1;
-      how[i] = INFO_WHOLE;
-      whole_left--;
-    }
+    InfoBase *b = base[i] = bs ? base_for(bs, s->p[i].id, true) : NULL;
+    how[i] = bs ? INFO_SAME : INFO_WHOLE; // no bases: everyone whole, with no changes
+    dsize[i] = b && b->info.id ? delta_write(&s->p[i], &b->info, NULL) : 1 << 30;
   }
-  for (int i = 0; i < n; i++) {
+  for (int j = 0; j < n && bs; j++) { // no base to build on: a new one, whole
+    int i = order[j];
     InfoBase *b = base[i];
-    if (how[i] >= 0) continue;
-    if (!b || (b->fulls > 0 && whole_left > 0)) {
-      how[i] = INFO_WHOLE;
-      if (b) {
-        b->fulls--;
-        whole_left--;
-      }
-    } else {
-      how[i] = b->info.id && dsize[i] <= 1 + DELTA_MAX ? INFO_DELTA : INFO_SAME;
-    }
+    if (!b || dsize[i] <= 1 + DELTA_MAX || whole_left <= 0 || room < whole + 1) continue;
+    b->no++;
+    b->info = s->p[i];
+    b->fulls = 1; // and once more, in case this one is lost
+    b->renew = now + BASE_RENEW_MS + (int64_t)(i * 397 % 1000); // not all at once
+    dsize[i] = 1;
+    how[i] = INFO_WHOLE;
+    whole_left--;
+    room -= whole + 1;
+  }
+  for (int j = 0; j < n && bs; j++) { // the changes since their base
+    int i = order[j];
+    if (how[i] != INFO_SAME || !base[i] || dsize[i] > 1 + DELTA_MAX || room < dsize[i]) continue;
+    how[i] = INFO_DELTA;
+    room -= dsize[i];
+  }
+  for (int j = 0; j < n && bs; j++) { // room left: the bases due (a newcomer needs them)
+    int i = order[j];
+    InfoBase *b = base[i];
+    if (how[i] != INFO_DELTA || whole_left <= 0 || now < b->renew || room + dsize[i] < whole + 1) continue;
+    room += dsize[i] - (whole + 1);
+    b->no++;
+    b->info = s->p[i];
+    b->fulls = 1;
+    b->renew = now + BASE_RENEW_MS + (int64_t)(i * 397 % 1000);
+    dsize[i] = 1;
+    how[i] = INFO_WHOLE;
+    whole_left--;
+  }
+  for (int j = 0; j < n && bs; j++) { // ... and the second sending of recent ones
+    int i = order[j];
+    InfoBase *b = base[i];
+    if (how[i] != INFO_DELTA || whole_left <= 0 || b->fulls <= 0 || room < whole) continue;
+    room -= whole; // the base again, then the changes
+    b->fulls--;
+    how[i] = INFO_WHOLE;
+    whole_left--;
   }
   for (int i = 0; i < n; i++) {
     const Info *p = &s->p[i];
@@ -233,6 +264,44 @@ bool state_unpack(const uint8_t *in, int len, State *s, Bases *bases) {
   if (bases) *bases = bs;
   *s = t;
   return true;
+}
+
+_Static_assert(PARCEL_CAP <= 32 * PIECE, "Assembly.have has a bit for each piece");
+
+int animal_pieces(int total) { return total <= 0 ? 0 : (total + PIECE - 1) / PIECE; }
+
+const uint8_t *animal_piece(Assembly *as, int n, uint32_t from, const AnimalHdr *a, const uint8_t *piece, int plen,
+                            int64_t now, int *len) {
+  int total = a->total, off = a->off;
+  // a piece is where a piece can be, and as long as that piece is
+  if (total <= 0 || total > PARCEL_CAP || off % PIECE || off >= total || plen != a->len ||
+      plen != (total - off < PIECE ? total - off : PIECE))
+    return NULL;
+  Assembly *s = NULL, *oldest = NULL;
+  for (int i = 0; i < n && !s; i++)
+    if (as[i].used && as[i].from == from && as[i].trade == a->trade && as[i].idx == a->idx) s = &as[i];
+  for (int i = 0; i < n && !s; i++) {
+    if (!as[i].used) s = &as[i];
+    else if (!oldest || as[i].ms < oldest->ms) oldest = &as[i];
+  }
+  if (!s) s = oldest;
+  if (!s) return NULL;
+  if (!s->used || s->from != from || s->trade != a->trade || s->idx != a->idx || s->total != total) {
+    s->used = true; // a new parcel (or the same one, packed again)
+    s->from = from;
+    s->trade = a->trade;
+    s->idx = a->idx;
+    s->total = (uint16_t)total;
+    s->have = 0;
+  }
+  memcpy(s->data + off, piece, (size_t)plen);
+  s->have |= 1u << (off / PIECE);
+  s->ms = now;
+  int pieces = animal_pieces(total);
+  if (s->have != (pieces >= 32 ? 0xffffffffu : (1u << pieces) - 1)) return NULL;
+  s->used = false;
+  *len = total;
+  return s->data;
 }
 
 static bool same_addr(const NetAddr *a, const NetAddr *b) { return a->ip == b->ip && a->port == b->port; }

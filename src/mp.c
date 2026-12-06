@@ -753,11 +753,13 @@ void mp_frame(SDL_Renderer *r, int out_w, int out_h, int win_w, int win_h) {
                     : e == NET_RELAY_FULL  ? "that game is full"
                     : e == NET_RELAY_BUSY  ? "the relay is full, try later"
                     : e == NET_RELAY_NO_NAME ? "cannot find the relay (check relay= in mp.cfg)"
+                    : e == NET_RELAY_MANY  ? "too many games from your address on the relay, try later"
                                            : "the relay does not answer");
       g_off_panel = true;
     }
   }
   if (g_mode == MODE_OFF) {
+    parcels_tick(); // animals from before the game closed, and ones that timed out
     draw_offline(r);
     return;
   }
@@ -850,6 +852,7 @@ void mp_init(void) {
   records_load();
   hist_load();
   loans_load();
+  parcels_load();
   set_name(name && *name ? name : def);
   const char *relay = getenv("HMP_RELAY");
   if (relay && *relay) snprintf(g_relay_str, sizeof g_relay_str, "%s", relay);
@@ -1073,8 +1076,8 @@ bool mp_command(const char *cmd, const char *rest) {
     for (int i = 0; i < n; i++) {
       char gl[160];
       genes_line(c[i].genes, gl, sizeof gl);
-      hmp_log("mp:   %d. %s (%.8s, %d of %d days) key %08x%s%s", i + 1, c[i].name, c[i].kind, c[i].age, c[i].max_age,
-              c[i].key, gl[0] ? ", genes: " : "", gl);
+      hmp_log("mp:   %d. %s (%.8s, %d of %d days) key %08x dna %08x%s%s", i + 1, c[i].name, c[i].kind, c[i].age,
+              c[i].max_age, c[i].key, cargo_dna(c[i].key), gl[0] ? ", genes: " : "", gl);
     }
     for (int i = 0; i < ITEMS; i++) hmp_log("mp:   %d %s", cargo_item_get(i), cargo_item_name(i, 2));
   } else if (!strcmp(sub, "clone") || !strcmp(sub, "drop")) { // tests: mp clone N, mp drop N

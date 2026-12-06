@@ -85,13 +85,19 @@ typedef struct {
 #define REC_MAX 200
 #define BETTOR_MAX 64
 
-// An animal on its way to another game (src/session.c, parcels).
-#define PARCEL_CAP 4096
+// An animal on its way to another game (src/session.c, parcels). Kept in
+// HMP_HOME/parcels.bin until the other game has it: if this game closes first, it goes
+// back into the trailer the next time the truck is on the map.
 typedef struct {
   bool used;
+  bool saved;   // in parcels.bin
+  bool orphan;  // from parcels.bin: the game closed while it was on its way
   uint32_t to, trade;
   uint8_t idx;
+  char to_name[NAME_LEN]; // who it was for
   char name[16];
+  uint32_t dna; // cargo_dna as it left (0 not known)
+  int twins;    // animals of its name and dna left in the trailer then (clones)
   int len;
   uint8_t data[PARCEL_CAP];
   int64_t first_ms, last_ms;
@@ -151,6 +157,7 @@ extern int g_expect_n;
 extern bool g_deaf;
 void parcel_send(Parcel *p);
 void parcels_tick(void);
+void parcels_load(void);
 void on_animal(const Hdr *h, const uint8_t *body, int len);
 void on_got(const Hdr *h, const uint8_t *body, int len);
 void set_name(const char *name);

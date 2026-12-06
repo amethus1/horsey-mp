@@ -138,6 +138,194 @@ static void test_state_bases(void) {
   CHECK(!memcmp(&keep, &cl, sizeof cl) && !memcmp(&keep_rx, &rx, sizeof rx));
 }
 
+// The worst a session can be: eight players whose every byte changes all the time,
+// and four trades under way. No packet passes STATE_MAX, every one unpacks, and once
+// the churn stops the client has everyone exactly within a few packets.
+static void test_state_budget(void) {
+  static State host, cl;
+  static Bases tx, rx;
+  memset(&tx, 0, sizeof tx);
+  memset(&rx, 0, sizeof rx);
+  memset(&cl, 0, sizeof cl);
+  int bad = 0, big = 0, largest = 0, caught_up = -1, fresh[MP_MAX] = {0}, gap = 0;
+  int64_t now = 5000000;
+  random_state(&host, MP_MAX);
+  for (int i = 0; i < TRADES; i++) host.trade[i].status = TR_OPEN;
+  for (int t = 0; t < 400; t++, now += 100) {
+    if (t < 300) { // churn: half the players change wholly, the rest a little
+      for (int i = 0; i < MP_MAX; i++) {
+        uint32_t id = 500 + (uint32_t)i;
+        if (i % 2 || t % 7 == 0) t_fill(&host.p[i], sizeof(Info));
+        else host.p[i].progress[0] += 0.01f;
+        host.p[i].id = id;
+      }
+    }
+    int len = state_pack(&host, &tx, now, g_wire, (int)sizeof g_wire);
+    if (len <= 0) {
+      bad++;
+      continue;
+    }
+    big += len > STATE_MAX;
+    if (len > largest) largest = len;
+    bad += !state_unpack(g_wire, len, &cl, &rx);
+    for (int i = 0; i < MP_MAX; i++) // nobody waits long for their turn
+      for (int k = 0; k < cl.n; k++)
+        if (cl.p[k].id == host.p[i].id && !memcmp(&cl.p[k], &host.p[i], sizeof(Info))) fresh[i] = t;
+    for (int i = 0; i < MP_MAX && t > 10; i++) gap = t - fresh[i] > gap ? t - fresh[i] : gap;
+    if (t >= 300 && caught_up < 0 && cl.n == MP_MAX && !memcmp(cl.p, host.p, sizeof host.p)) caught_up = t;
+  }
+  CHECK_EQ_INT(bad, 0);
+  CHECK_EQ_INT(big, 0);
+  CHECK(largest > STATE_MAX - 400); // it did fill packets
+  CHECK(caught_up >= 300 && caught_up <= 306);
+  CHECK(gap <= 8); // two whole Infos fit beside four trades: 0.6 s at worst here
+  // and every byte of the header and trades made it across each time
+  CHECK(!memcmp(cl.trade, host.trade, sizeof host.trade));
+  CHECK_EQ_INT(cl.race_id, host.race_id);
+  // a packer given less room than the header and trades need says so
+  CHECK_EQ_INT(state_pack(&host, &tx, now, g_wire, 200), -1);
+}
+
+// ---------------------------------------------------------------- animals in pieces
+
+// The pieces of a packed animal, as parcel_send makes them.
+static int make_pieces(const uint8_t *data, int total, uint32_t trade, uint8_t idx, AnimalHdr *h, const uint8_t **at) {
+  int n = 0;
+  for (int off = 0; off < total; off += PIECE, n++) {
+    int len = total - off < PIECE ? total - off : PIECE;
+    h[n] = (AnimalHdr){1, trade, idx, 0, (uint16_t)len, (uint16_t)off, (uint16_t)total};
+    at[n] = data + off;
+  }
+  return n;
+}
+
+static void test_animal_pieces(void) {
+  static Assembly as[ASSEMBLIES];
+  static uint8_t data[PARCEL_CAP];
+  AnimalHdr h[8];
+  const uint8_t *at[8];
+  CHECK_EQ_INT(animal_pieces(0), 0);
+  CHECK_EQ_INT(animal_pieces(1), 1);
+  CHECK_EQ_INT(animal_pieces(PIECE), 1);
+  CHECK_EQ_INT(animal_pieces(PIECE + 1), 2);
+  CHECK_EQ_INT(animal_pieces(PARCEL_CAP), 5);
+  CHECK((int)sizeof(Hdr) + (int)sizeof(AnimalHdr) + PIECE <= WIRE_MAX);
+  // any order, pieces again and pieces lost (and sent again later): the same bytes
+  int bad = 0, whole_count = 0;
+  for (int it = 0; it < 500; it++) {
+    memset(as, 0, sizeof as);
+    int total = it < 4 ? (int[]){1, PIECE, PIECE + 1, PARCEL_CAP}[it] : 1 + (int)t_below(PARCEL_CAP);
+    t_fill(data, (size_t)total);
+    int n = make_pieces(data, total, 77, 2, h, at), got = -1, done = 0;
+    for (int round = 0; round < 20 && !done; round++) {
+      for (int k = 0; k < n * 2 && !done; k++) {
+        int j = (int)t_below((uint32_t)n);
+        if (t_below(3) == 0) continue; // lost
+        int len = 0;
+        const uint8_t *w = animal_piece(as, ASSEMBLIES, 9, &h[j], at[j], h[j].len, round * 100 + k, &len);
+        if (w) {
+          done = 1;
+          got = len;
+          bad += len != total || memcmp(w, data, (size_t)total) != 0;
+        }
+      }
+    }
+    bad += !done;
+    whole_count += done && got == total;
+  }
+  CHECK_EQ_INT(bad, 0);
+  CHECK_EQ_INT(whole_count, 500);
+  // pieces that cannot be: wrong length, off the end, not on a piece, too big, a lie
+  memset(as, 0, sizeof as);
+  t_fill(data, 2500);
+  int n = make_pieces(data, 2500, 5, 1, h, at), len = 0;
+  AnimalHdr b = h[0];
+  b.len = PIECE - 1;
+  CHECK(!animal_piece(as, ASSEMBLIES, 9, &b, at[0], b.len, 1, &len));
+  b = h[2];
+  b.len = PIECE; // the last piece is shorter
+  CHECK(!animal_piece(as, ASSEMBLIES, 9, &b, at[2], PIECE, 1, &len));
+  b = h[1];
+  b.off = 999;
+  CHECK(!animal_piece(as, ASSEMBLIES, 9, &b, at[1], b.len, 1, &len));
+  b = h[0];
+  b.total = PARCEL_CAP + 1;
+  CHECK(!animal_piece(as, ASSEMBLIES, 9, &b, at[0], b.len, 1, &len));
+  b = h[0];
+  b.off = 3000; // past the total
+  CHECK(!animal_piece(as, ASSEMBLIES, 9, &b, at[0], b.len, 1, &len));
+  CHECK(!animal_piece(as, ASSEMBLIES, 9, &h[0], at[0], h[0].len - 1, 1, &len)); // fewer bytes than it says
+  bool none = true;
+  for (int i = 0; i < ASSEMBLIES; i++) none &= !as[i].used;
+  CHECK(none); // none of that took a slot
+  // one sender's pieces are not another's; the same parcel packed again starts over
+  CHECK(!animal_piece(as, ASSEMBLIES, 9, &h[0], at[0], h[0].len, 1, &len));
+  CHECK(!animal_piece(as, ASSEMBLIES, 10, &h[1], at[1], h[1].len, 2, &len));
+  CHECK(!animal_piece(as, ASSEMBLIES, 9, &h[1], at[1], h[1].len, 3, &len));
+  const uint8_t *w = animal_piece(as, ASSEMBLIES, 9, &h[2], at[2], h[2].len, 4, &len);
+  CHECK(w && len == 2500 && !memcmp(w, data, 2500));
+  static uint8_t other[PARCEL_CAP];
+  t_fill(other, 1500);
+  AnimalHdr h2[8];
+  const uint8_t *at2[8];
+  make_pieces(other, 1500, 5, 1, h2, at2);
+  CHECK(!animal_piece(as, ASSEMBLIES, 9, &h[0], at[0], h[0].len, 5, &len)); // 2500 bytes...
+  CHECK(!animal_piece(as, ASSEMBLIES, 9, &h2[1], at2[1], h2[1].len, 6, &len)); // ... now 1500: over
+  w = animal_piece(as, ASSEMBLIES, 9, &h2[0], at2[0], h2[0].len, 7, &len);
+  CHECK(w && len == 1500 && !memcmp(w, other, 1500));
+  // more parcels at once than slots: the oldest goes, the newest finish
+  memset(as, 0, sizeof as);
+  for (uint32_t t = 0; t < ASSEMBLIES + 2; t++) {
+    h[0].trade = t;
+    CHECK(!animal_piece(as, ASSEMBLIES, 9, &h[0], at[0], h[0].len, 10 + t, &len));
+  }
+  int finished = 0;
+  for (uint32_t t = 2; t < ASSEMBLIES + 2; t++) { // the newest kept their first piece
+    h[1].trade = h[2].trade = t;
+    animal_piece(as, ASSEMBLIES, 9, &h[1], at[1], h[1].len, 20 + t, &len);
+    finished += animal_piece(as, ASSEMBLIES, 9, &h[2], at[2], h[2].len, 30 + t, &len) != NULL;
+  }
+  CHECK_EQ_INT(finished, ASSEMBLIES);
+  for (uint32_t t = 0; t < 2; t++) { // the oldest lost theirs: not whole without it
+    h[1].trade = h[2].trade = t;
+    animal_piece(as, ASSEMBLIES, 9, &h[1], at[1], h[1].len, 40 + t, &len);
+    CHECK(!animal_piece(as, ASSEMBLIES, 9, &h[2], at[2], h[2].len, 50 + t, &len));
+  }
+  (void)n;
+}
+
+static void fuzz_animal_pieces(void) {
+  static Assembly as[ASSEMBLIES];
+  static uint8_t buf[sizeof(AnimalHdr) + PARCEL_CAP + 16];
+  memset(as, 0, sizeof as);
+  int iters = t_fuzz_iters(), wholes = 0, bad = 0;
+  for (int it = 0; it < iters; it++) {
+    int blen = (int)t_below(sizeof buf);
+    t_fill(buf, (size_t)blen);
+    AnimalHdr a;
+    memset(&a, 0, sizeof a);
+    memcpy(&a, buf, blen < (int)sizeof a ? (size_t)blen : sizeof a);
+    if (it % 3 == 0) { // often a plausible header
+      a.total = (uint16_t)(1 + t_below(PARCEL_CAP + 2));
+      a.off = (uint16_t)(PIECE * t_below(6));
+      a.len = (uint16_t)(a.total > a.off ? (a.total - a.off < PIECE ? a.total - a.off : PIECE) : t_below(2000));
+      blen = (int)sizeof a + a.len;
+      if (blen > (int)sizeof buf) blen = (int)sizeof buf;
+    }
+    int plen = blen - (int)sizeof a, len = -1;
+    if (plen < 0) plen = 0;
+    const uint8_t *w = animal_piece(as, ASSEMBLIES, (uint32_t)t_below(3), &a, buf + sizeof a, plen, it, &len);
+    if (w) {
+      wholes++;
+      bad += len < 1 || len > PARCEL_CAP;
+    }
+    for (int i = 0; i < ASSEMBLIES; i++)
+      bad += as[i].used && (as[i].total < 1 || as[i].total > PARCEL_CAP || as[i].have >= (1u << animal_pieces(as[i].total)));
+  }
+  CHECK_EQ_INT(bad, 0);
+  CHECK(wholes > 0); // some single-piece parcels made it
+}
+
 static void test_state_short_buffers(void) {
   static State s, out, keep;
   random_state(&s, 3);
@@ -562,12 +750,13 @@ static void fuzz_state(void) {
   // a packet of changes since bases the receiver has (rx0)
   memset(&tx, 0, sizeof tx);
   memset(&rx0, 0, sizeof rx0);
-  int dlen = state_pack(&s, &tx, 1000, delta, (int)sizeof delta);
-  state_unpack(delta, dlen, &out, &rx0);
-  dlen = state_pack(&s, &tx, 1100, delta, (int)sizeof delta);
-  state_unpack(delta, dlen, &out, &rx0);
+  int dlen = 0;
+  for (int t = 0; t < 8; t++) { // every base sent twice (a few go per packet)
+    dlen = state_pack(&s, &tx, 1000 + t * 100, delta, (int)sizeof delta);
+    state_unpack(delta, dlen, &out, &rx0);
+  }
   for (int i = 0; i < 3; i++) s.p[i].progress[0] += 1;
-  dlen = state_pack(&s, &tx, 1200, delta, (int)sizeof delta);
+  dlen = state_pack(&s, &tx, 1800, delta, (int)sizeof delta);
   CHECK_EQ_INT(delta[offsetof(State, p) + 4], 1); // INFO_DELTA
   int n = t_fuzz_iters(), accepted = 0, insane = 0;
   for (int it = 0; it < n; it++) {
@@ -688,10 +877,13 @@ void test_mp(void) {
   test_state_short_buffers();
   test_state_bad_counts();
   test_state_bases();
+  test_state_budget();
+  test_animal_pieces();
   test_clean();
   test_offer_checked();
   test_trade_hash();
   test_payout();
   fuzz_state();
+  fuzz_animal_pieces();
   fuzz_receive();
 }

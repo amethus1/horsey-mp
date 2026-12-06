@@ -314,11 +314,13 @@ void loan_give_back(Loan *l) {
   for (int j = 0; j < OUT_MAX && !p; j++)
     if (!g_out[j].used) p = &g_out[j];
   int len = p ? cargo_pack(c[k].key, p->data, PARCEL_CAP) : -1;
+  uint32_t dna = p ? cargo_dna(c[k].key) : 0;
   if (len <= 0 || !cargo_remove(c[k].key)) {
     trade_say("%s could not be packed to go back", l->name);
     return;
   }
   p->used = true;
+  p->dna = dna;
   p->to = o->id;
   p->trade = l->trade;
   p->idx = (uint8_t)(l->idx | RETURN_BIT);
@@ -461,11 +463,13 @@ void trade_update(void) {
           if (!g_out[j].used) p = &g_out[j];
         const CargoAnimal *c = cargo_of(g_me.id, give.animal[k]);
         int len = p ? cargo_pack(give.animal[k], p->data, PARCEL_CAP) : -1;
+        uint32_t dna = p ? cargo_dna(give.animal[k]) : 0;
         if (len <= 0 || !c || !cargo_remove(give.animal[k])) {
           missing++;
           continue;
         }
         p->used = true;
+        p->dna = dna;
         p->to = other_id;
         p->trade = t->id;
         p->idx = (uint8_t)k;

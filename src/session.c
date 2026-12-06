@@ -232,6 +232,32 @@ static bool sure_first(const Hdr *h, const SureHdr *sh) {
 
 // ---------------------------------------------------------------- receiving
 
+// A packet of the mod's from another version of it (it never sees this one's). Both
+// sides are told, so nobody waits for a game that cannot answer: the host answers a
+// newcomer's hello with a bare PK_BYE of its own version (never more often than twice
+// a second, and smaller than what it answers).
+static void other_version(const Hdr *h, const NetAddr *from, int64_t now) {
+  static int64_t s_said, s_answered;
+  bool newer = h->version > PROTO_VERSION; // then I am the one to update
+  const char *msg = NULL;
+  if (g_mode == MODE_HOST && h->type == PK_INFO) {
+    if (now - s_answered >= 500) {
+      s_answered = now;
+      send_pk(from, PK_BYE, NULL, 0);
+    }
+    msg = newer ? "A newer mod tried to join: restart Horsey MP to update"
+                : "An older mod tried to join: they need to restart Horsey MP to update";
+  } else if (g_mode == MODE_CLIENT && from->ip == g_host_addr.ip && from->port == g_host_addr.port) {
+    msg = newer ? "The host's mod is newer: restart Horsey MP to update"
+                : "The host's mod is older: they need to restart Horsey MP to update";
+  }
+  if (msg && (!s_said || now - s_said > 20000)) {
+    s_said = now;
+    note(msg);
+    hmp_log("mp: version %d here, %d there", PROTO_VERSION, h->version);
+  }
+}
+
 // Host: pass a packet on, unchanged, to everyone but its sender.
 static void relay_all(const Hdr *h, const uint8_t *raw, int rawlen) {
   for (int i = 0; i < MP_MAX; i++)
@@ -248,7 +274,11 @@ void receive(int64_t now) {
     if (n < (int)sizeof(Hdr)) continue;
     Hdr h;
     memcpy(&h, buf, sizeof h);
-    if (h.magic != MAGIC || h.version != PROTO_VERSION || h.from == g_me.id || !sender_ok(&h, &from)) continue;
+    if (h.magic == MAGIC && h.version != PROTO_VERSION && h.from != g_me.id) {
+      other_version(&h, &from, now);
+      continue;
+    }
+    if (h.magic != MAGIC || h.from == g_me.id || !sender_ok(&h, &from)) continue;
     const uint8_t *body = buf + sizeof h;
     int len = n - (int)sizeof h;
     switch (h.type) {
@@ -375,12 +405,88 @@ static uint32_t g_got[32]; // trade * 8 + idx of animals I received
 static int g_got_n;
 bool g_deaf; // test (mp deaf 1): ignore animals sent to me
 
+static Assembly g_asm[ASSEMBLIES]; // animals coming in, piece by piece
+
+// parcels.bin: the parcels on their way, so an animal is not lost when the game closes
+// before the other game has it.
+static void parcels_path(char *out, size_t n) { snprintf(out, n, "%s/parcels.bin", hmp_home()); }
+
+static void parcels_save(void) {
+  char path[1024], tmp[1040];
+  parcels_path(path, sizeof path);
+  uint32_t magic = 0x31435048u, n = 0, sz = sizeof(Parcel); // "HPC1"
+  for (int i = 0; i < OUT_MAX; i++) n += g_out[i].used;
+  if (!n) {
+    remove(path);
+    return;
+  }
+  snprintf(tmp, sizeof tmp, "%s.tmp", path);
+  FILE *f = fopen(tmp, "wb");
+  if (!f) return;
+  fwrite(&magic, 4, 1, f);
+  fwrite(&n, 4, 1, f);
+  fwrite(&sz, 4, 1, f);
+  for (int i = 0; i < OUT_MAX; i++)
+    if (g_out[i].used) fwrite(&g_out[i], sizeof g_out[i], 1, f);
+  if (fclose(f) == 0) plat_replace(tmp, path);
+}
+
+void parcels_load(void) {
+  char path[1024];
+  parcels_path(path, sizeof path);
+  FILE *f = fopen(path, "rb");
+  if (!f) return;
+  uint32_t magic = 0, n = 0, sz = 0;
+  int got = 0;
+  if (fread(&magic, 4, 1, f) == 1 && fread(&n, 4, 1, f) == 1 && fread(&sz, 4, 1, f) == 1 &&
+      magic == 0x31435048u && sz == sizeof(Parcel) && n <= OUT_MAX) {
+    for (uint32_t i = 0; i < n; i++) {
+      Parcel p;
+      if (fread(&p, sizeof p, 1, f) != 1) break;
+      if (!p.used || p.len <= 0 || p.len > PARCEL_CAP) continue;
+      p.name[sizeof p.name - 1] = 0;
+      p.to_name[sizeof p.to_name - 1] = 0;
+      p.orphan = p.saved = true; // its trade was in another session: it only goes back
+      g_out[got++] = p;
+    }
+  }
+  fclose(f);
+  if (got) hmp_log("mp: %d animal(s) were on their way when the game closed", got);
+}
+
+static void parcel_free(Parcel *p) {
+  p->used = false;
+  if (p->saved) {
+    p->saved = false;
+    parcels_save();
+  }
+}
+
+// Animals in my trailer of this name and dna (clones share both).
+static int trailer_twins(const char *name, uint32_t dna) {
+  CargoAnimal c[CARGO_MAX];
+  int n = cargo_list(c, CARGO_MAX), k = 0;
+  for (int i = 0; i < n && dna; i++) k += !strcmp(c[i].name, name) && cargo_dna(c[i].key) == dna;
+  return k;
+}
+
 void parcel_send(Parcel *p) {
-  static uint8_t buf[sizeof(AnimalHdr) + PARCEL_CAP];
-  AnimalHdr h = {p->to, p->trade, p->idx, 0, (uint16_t)p->len};
-  memcpy(buf, &h, sizeof h);
-  memcpy(buf + sizeof h, p->data, (size_t)p->len);
-  send_to(p->to, PK_ANIMAL, buf, sizeof h + (size_t)p->len);
+  if (!p->saved) { // a new parcel (out of the trailer now): on disk before it goes
+    const Info *o = player(p->to);
+    snprintf(p->to_name, sizeof p->to_name, "%s", o ? o->name : "them");
+    p->twins = trailer_twins(p->name, p->dna);
+    p->orphan = false;
+    p->saved = true;
+    parcels_save();
+  }
+  static uint8_t buf[sizeof(AnimalHdr) + PIECE];
+  for (int off = 0; off < p->len; off += PIECE) {
+    int n = p->len - off < PIECE ? p->len - off : PIECE;
+    AnimalHdr h = {p->to, p->trade, p->idx, 0, (uint16_t)n, (uint16_t)off, (uint16_t)p->len};
+    memcpy(buf, &h, sizeof h);
+    memcpy(buf + sizeof h, p->data + off, (size_t)n);
+    send_to(p->to, PK_ANIMAL, buf, sizeof h + (size_t)n);
+  }
   p->last_ms = now_ms();
 }
 
@@ -392,7 +498,34 @@ static void parcel_back(Parcel *p, const char *why) {
     trade_say("%s %s, so %s is back in your trailer", o ? o->name : "They", why, p->name);
   else
     trade_say("%s %s, and %s could not be put back!", o ? o->name : "They", why, p->name);
-  p->used = false;
+  parcel_free(p);
+}
+
+// A parcel from before the game closed: back into the trailer once the game is on the
+// map (a save is loaded), unless the trailer has it already (the game was not saved
+// after the trade, so the save still had it): more animals of its name and genes than
+// were left when it went. When that cannot be told, it goes back: two of one animal
+// beat none.
+static void orphan_tick(Parcel *p, int64_t now) {
+  static int64_t s_map_since, s_tried;
+  if (!map_on_now()) {
+    s_map_since = 0;
+    return;
+  }
+  if (!s_map_since) s_map_since = now;
+  if (now - s_map_since < 2000 || now - s_tried < 3000) return;
+  s_tried = now;
+  if (p->dna && trailer_twins(p->name, p->dna) > p->twins) {
+    trade_say("%s did not reach %s before the game closed; it is still in your trailer", p->name, p->to_name);
+    parcel_free(p);
+    return;
+  }
+  char nm[16];
+  if (cargo_unpack(p->data, p->len, nm)) {
+    trade_say("%s did not reach %s before the game closed, so it is back in your trailer", p->name, p->to_name);
+    g_my_ncargo = cargo_list(g_my_cargo, CARGO_MAX);
+    parcel_free(p);
+  }
 }
 
 void parcels_tick(void) {
@@ -400,12 +533,16 @@ void parcels_tick(void) {
   for (int i = 0; i < OUT_MAX; i++) {
     Parcel *p = &g_out[i];
     if (!p->used) continue;
+    if (p->orphan) {
+      orphan_tick(p, now);
+      continue;
+    }
     if (now - p->first_ms > 60000) {
       parcel_back(p, "did not get the animal in a minute");
       for (int k = 0; k < LOAN_MAX && (p->idx & RETURN_BIT); k++)
         if (g_loan[k].used && !g_loan[k].mine && g_loan[k].trade == p->trade) g_loan[k].sending = false;
     }
-    else if (now - p->last_ms > 700) parcel_send(p);
+    else if (now - p->last_ms > 700 && g_mode != MODE_OFF) parcel_send(p);
   }
 }
 
@@ -427,7 +564,7 @@ void on_animal(const Hdr *h, const uint8_t *body, int len) {
     if (a.idx & RETURN_BIT) { // a loan that is over: I have it back (1), or I took my copy back (2)
       bool had = false;
       for (int k = 0; k < 32; k++) had |= g_got[k] == ((a.trade * 8u + (a.idx & 7)) ^ 0x80000000u);
-      AnimalHdr got = {h->from, a.trade, a.idx, had ? 1 : 2, 0};
+      AnimalHdr got = {h->from, a.trade, a.idx, had ? 1 : 2, 0, 0, 0};
       send_to(h->from, PK_GOT, &got, sizeof got);
     }
     return;
@@ -438,9 +575,12 @@ void on_animal(const Hdr *h, const uint8_t *body, int len) {
     if (g_got[k] == tag) have = true;
   uint8_t ok = 1;
   if (!have) {
+    int whole = 0;
+    const uint8_t *data = animal_piece(g_asm, ASSEMBLIES, h->from, &a, body + sizeof a, a.len, now_ms(), &whole);
+    if (!data) return; // more pieces to come
     char nm[16];
     const Info *o = player(h->from);
-    ok = cargo_unpack(body + sizeof a, a.len, nm);
+    ok = cargo_unpack(data, whole, nm);
     if (ok) {
       g_got[g_got_n++ % 32] = tag;
       if (back) {
@@ -455,7 +595,7 @@ void on_animal(const Hdr *h, const uint8_t *body, int len) {
       trade_say("An animal from %s could not be made in your game; it goes back to them", o ? o->name : "them");
     }
   }
-  AnimalHdr got = {h->from, a.trade, a.idx, ok, 0};
+  AnimalHdr got = {h->from, a.trade, a.idx, ok, 0, 0, 0};
   send_to(h->from, PK_GOT, &got, sizeof got);
 }
 
@@ -466,10 +606,10 @@ void on_got(const Hdr *h, const uint8_t *body, int len) {
   if (a.to != g_me.id) return;
   for (int i = 0; i < OUT_MAX; i++) {
     Parcel *p = &g_out[i];
-    if (!p->used || p->to != h->from || p->trade != a.trade || p->idx != a.idx) continue;
+    if (!p->used || p->orphan || p->to != h->from || p->trade != a.trade || p->idx != a.idx) continue;
     if (a.ok) {
       hmp_log("mp: %s arrived", p->name);
-      p->used = false;
+      parcel_free(p);
       if (p->idx & RETURN_BIT) {
         const Info *o = player(h->from);
         Loan *l = o ? loan_find(false, o->name, p->trade, p->idx & 7) : NULL;

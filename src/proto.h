@@ -15,7 +15,7 @@
 
 enum { PH_LOBBY = 0, PH_COUNTDOWN, PH_RACING, PH_RESULTS };
 enum { PK_INFO = 1, PK_STATE, PK_PING, PK_PONG, PK_POSE, PK_BYE, PK_TRUCK, PK_CARGO, PK_ANIMAL, PK_GOT, PK_CHAT, PK_LOAN, PK_ACK };
-#define PROTO_VERSION 12 // players need the same mod version to see each other
+#define PROTO_VERSION 13 // players need the same mod version to see each other
 #define CHAT_LEN 96 // PK_CHAT: one line of text, ended by a 0
 
 // Messages that must arrive (PK_CHAT, PK_LOAN) start with this: who it is for (0 =
@@ -132,13 +132,41 @@ typedef struct __attribute__((packed)) {
   uint8_t pad[3];
 } PoseHdr;
 
-// PK_ANIMAL (the packed animal follows) and PK_GOT, see src/session.c.
+// PK_ANIMAL (a piece of the packed animal follows) and PK_GOT, see src/session.c. A
+// packed animal (up to PARCEL_CAP bytes) goes in pieces of PIECE bytes, the last one
+// shorter, each in its own packet; the receiver puts them together (animal_piece) and
+// answers PK_GOT once it has them all. The giver sends every piece again until then.
+#define PARCEL_CAP 4096
+#ifndef PIECE // (a test build may make it smaller, to see more pieces)
+#define PIECE 1000
+#endif
 typedef struct __attribute__((packed)) {
   uint32_t to, trade;
   uint8_t idx; // which of the trade's animals
   uint8_t ok;  // PK_GOT: 1 it is in their trailer, 0 their game could not make it
-  uint16_t len; // PK_ANIMAL: the packed animal follows
+  uint16_t len;   // PK_ANIMAL: this piece's bytes, which follow
+  uint16_t off;   // ... where they go in the packed animal (a multiple of PIECE)
+  uint16_t total; // ... and the packed animal's length
 } AnimalHdr;
+
+// Pieces coming in. animal_piece puts one in its place; once a parcel has every piece
+// it returns the packed animal (*len its length; good until the next call), else
+// NULL. A piece that is not what a piece can be is dropped; one whose total differs
+// from the pieces before starts that parcel over; with every slot taken the oldest
+// goes.
+#define ASSEMBLIES 4
+typedef struct {
+  bool used;
+  uint32_t from, trade;
+  uint8_t idx;
+  uint16_t total;
+  uint32_t have; // bit k: piece k is in
+  int64_t ms;   // the last piece
+  uint8_t data[PARCEL_CAP];
+} Assembly;
+int animal_pieces(int total); // how many pieces a packed animal takes
+const uint8_t *animal_piece(Assembly *as, int n, uint32_t from, const AnimalHdr *a, const uint8_t *piece, int plen,
+                            int64_t now, int *len);
 
 // The session on the wire: only the players there are and the trades under way. Each
 // player's Info travels as the bytes that changed since a "base", a copy of it both
@@ -155,7 +183,15 @@ typedef struct {
 typedef struct {
   InfoBase b[MP_MAX];
   uint32_t ids[MP_MAX]; // (sender) who was in the last packet, to see newcomers
+  uint8_t turn;         // (sender) who goes first in the next packet
 } Bases;
+// The most one packet carries, its Hdr included. About 1200 bytes travel whole on any
+// path (the relay adds 12); a bigger packet is cut into pieces on the way and lost
+// whole when any piece is.
+#define WIRE_MAX 1180
+// A state packet with bases is never longer than this (without them, every Info goes
+// whole: for tests and small sessions).
+#define STATE_MAX (WIRE_MAX - (int)sizeof(Hdr))
 int state_pack(const State *s, Bases *bases, int64_t now, uint8_t *out, int cap);
 // s holds the last state on the way in (players whose Info cannot be made from this
 // packet keep theirs) and the new one on the way out; a bad packet changes nothing.

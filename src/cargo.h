@@ -22,6 +22,9 @@ typedef struct __attribute__((packed)) {
 // An animal's two gene copies (2 x 240 bytes, genes.h), from its object. False on a
 // build where they are not known or if they do not look like genes.
 bool cargo_genes(uint64_t animal, uint8_t copy_a[240], uint8_t copy_b[240]);
+// A trailer animal's genes as one number (both copies hashed; 0 not known): no two
+// animals but clones share it, so it tells one "Horse" from another.
+uint32_t cargo_dna(uint32_t key);
 
 // The game build has everything where the mod expects it (else no truck trading).
 bool cargo_ok(void);

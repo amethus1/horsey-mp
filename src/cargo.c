@@ -347,6 +347,15 @@ bool cargo_genes(uint64_t animal, uint8_t copy_a[240], uint8_t copy_b[240]) {
 #endif
 }
 
+uint32_t cargo_dna(uint32_t key) {
+  uint8_t a[GENES_N], b[GENES_N];
+  if (!cargo_genes(find_animal(key), a, b)) return 0;
+  uint32_t h = 2166136261u; // FNV-1a
+  for (int i = 0; i < GENES_N; i++) h = (h ^ a[i]) * 16777619u;
+  for (int i = 0; i < GENES_N; i++) h = (h ^ b[i]) * 16777619u;
+  return h ? h : 1;
+}
+
 // ---------------------------------------------------------------- tools
 
 static const char *k_item[ITEMS][2] = {{"lasso", "lassos"},      {"shovel", "shovels"},

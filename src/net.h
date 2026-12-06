@@ -23,7 +23,7 @@ int net_recv(void *buf, size_t cap, NetAddr *from); // -1 when nothing is waitin
 // Relay (see net.c): code NULL asks for a new room (the host), else joins that room.
 // Peers are then reached at ip 0, port = their tag (the host: tag 0).
 enum { NET_RELAY_OFF = 0, NET_RELAY_WAITING, NET_RELAY_READY, NET_RELAY_FAILED };
-enum { NET_RELAY_NO_ROOM = 1, NET_RELAY_FULL = 2, NET_RELAY_BUSY = 3, NET_RELAY_NO_NAME = 4 }; // net_relay_error
+enum { NET_RELAY_NO_ROOM = 1, NET_RELAY_FULL = 2, NET_RELAY_BUSY = 3, NET_RELAY_NO_NAME = 4, NET_RELAY_MANY = 5 }; // net_relay_error
 bool net_relay_open(const char *relay, const char *code);
 int net_relay_state(void);
 const char *net_relay_code(void); // the room's code ("" until the relay answers)

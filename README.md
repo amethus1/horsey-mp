@@ -48,6 +48,13 @@ changed, and starts your copy (named `play`; `PLAY_AS=NAME` for another). Host o
 join from the panel in the game (below). It uses the relay named in
 `tools/relay/default.txt`, if there is one.
 
+**It keeps itself up to date.** In a copy cloned with git, the launcher first takes
+the newest version from GitHub (`git fetch`, then a fast-forward), then rebuilds.
+It leaves a copy alone when files in it were changed by hand or it has commits of its
+own, and plays the version it has when GitHub does not answer within 15 seconds.
+`HMP_UPDATE=0` skips it. Everyone in a session needs the same version: when they
+differ, the game says whose mod is older.
+
 The mod works with the Apple-silicon game (the build in the table below). On an
 Intel Mac, or after a game update it does not know, it checks the game's code first
 and switches racing, the map, trading and money off rather than touch the wrong
@@ -125,13 +132,16 @@ room. It never looks inside them. Run it on any computer with a public address (
 small cloud server is plenty):
 
 ```bash
-cc -O2 -o relay tools/relay/relay.c && ./relay 47900
+cc -O2 -o relay tools/relay/relay.c && ./relay 47900          # ./relay 47900 127.0.0.1: this machine only
 ```
 
 Then each player points the mod at it once: `HMP_RELAY=your.server:47900` at launch,
 `mp relay your.server:47900`, or a line `relay=your.server:47900` in `mp.cfg`
 (`tools/relay/default.txt` sets it for the double-click launcher). The relay uses UDP
-port 47900; rooms close after 30 seconds without the host.
+port 47900; rooms close after 30 seconds without the host. So that one address cannot
+take it over, it allows 4 rooms hosted and 24 places in rooms per IP address, which
+is enough for a whole LAN party behind one router. It drops packets over 1400 bytes;
+the mod keeps all of its packets under 1200.
 
 **From a terminal**, by address. Each player sets their name:
 
@@ -265,7 +275,10 @@ takes both *Accept*s back. Money and tools change at once. Each animal you give 
 packed by the game's own save code, leaves your trailer, and is rebuilt in the other
 player's trailer by the game's own load code, with its name, genes, age and results
 (not its parents, who stay in the giver's game). If their game does not confirm it
-within a minute (they left, say), it comes back into your trailer. Animals standing
+within a minute (they left, say), it comes back into your trailer. It is kept on disk
+(`parcels.bin` in the copy's folder) until it arrives. If your game closes first, it
+goes back into your trailer the next time your truck is on the map, unless the save
+still has it because the game was not saved after the trade. Animals standing
 out at a track are not in the trailer: drive off (they climb back in) to trade them.
 
 How racing works:
@@ -393,7 +406,8 @@ and UBSan; no game or SDL needed, and CI runs them on every push.
 - Loans are honour-based: a borrower's mod gives the animal back when asked, but a
   borrower who quits for good keeps theirs (the lender takes back a copy).
 - If a delivery confirmation is lost for a whole minute while the animal did arrive,
-  both games end up with it (the giver gets it back rather than losing it).
+  both games end up with it (the giver gets it back rather than losing it). The same
+  goes for a game that closes while an animal is on its way.
 - Truck trading works with the arm64 game only, and checks the game build first.
 
 ## How it works
@@ -417,6 +431,15 @@ which piece of game code drew it: the lane lines, the finish post, a horse, the
 place labels, the bet ticket and so on (table below). A horse is a few hundred
 triangles: the mod copies them relative to the horse, so other players can draw it
 in their own lane. Each horse is told apart by the game's own object for it.
+
+**On the wire.** Every packet stays under about 1200 bytes, which travel whole on any
+path, so no packet is split on the way and lost whole when one piece goes missing.
+The host's state packet sends each player's details as the changes since a copy both
+sides keep. A newcomer, or someone with too many changes, gets the whole copy (about
+300 bytes). With eight players and four trades under way, not everyone fits in one
+packet, so they take turns, and nobody waits more than a few tenths of a second. A
+traded animal (packed, a few hundred bytes, up to 4 KB) goes in pieces of 1000
+bytes that the other game puts together (`src/proto.c`, `animal_piece`).
 
 **Places and genes** (Mac and Windows builds; found with the scanner and by reading
 the game's code, `src/cargo.c` and `src/genes.h` have the details). The game object's
