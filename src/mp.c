@@ -1070,8 +1070,12 @@ bool mp_command(const char *cmd, const char *rest) {
     CargoAnimal c[CARGO_MAX];
     int n = cargo_list(c, CARGO_MAX);
     hmp_log("mp: cargo ok=%d, %d animal%s", cargo_ok(), n, n == 1 ? "" : "s");
-    for (int i = 0; i < n; i++)
-      hmp_log("mp:   %d. %s (%.8s, %d of %d days) key %08x", i + 1, c[i].name, c[i].kind, c[i].age, c[i].max_age, c[i].key);
+    for (int i = 0; i < n; i++) {
+      char gl[160];
+      genes_line(c[i].genes, gl, sizeof gl);
+      hmp_log("mp:   %d. %s (%.8s, %d of %d days) key %08x%s%s", i + 1, c[i].name, c[i].kind, c[i].age, c[i].max_age,
+              c[i].key, gl[0] ? ", genes: " : "", gl);
+    }
     for (int i = 0; i < ITEMS; i++) hmp_log("mp:   %d %s", cargo_item_get(i), cargo_item_name(i, 2));
   } else if (!strcmp(sub, "clone") || !strcmp(sub, "drop")) { // tests: mp clone N, mp drop N
     CargoAnimal c[CARGO_MAX];

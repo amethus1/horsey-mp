@@ -418,9 +418,10 @@ place labels, the bet ticket and so on (table below). A horse is a few hundred
 triangles: the mod copies them relative to the horse, so other players can draw it
 in their own lane. Each horse is told apart by the game's own object for it.
 
-**Places and genes** (Mac build; found with the scanner and by reading the game's
-code, `src/cargo.c` and `src/genes.h` have the details). The game object's +0x254 is
-the place you are in (-1 the map); +0x448 points at the game's places, each with its
+**Places and genes** (Mac and Windows builds; found with the scanner and by reading
+the game's code, `src/cargo.c` and `src/genes.h` have the details). The game object's
++0x254 (Windows +0x264) is the place you are in (-1 the map); +0x448 (Windows +0x458)
+points at the game's places, each with its
 name ("Lasso-Mart") and spot on the map; the function that takes you into one when
 the truck reaches it can be called directly, and a place's animals are a list like
 the trailer's. An animal carries its 240 genes twice (two copies of 240 bytes), and

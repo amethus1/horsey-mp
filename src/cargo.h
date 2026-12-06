@@ -20,7 +20,7 @@ typedef struct __attribute__((packed)) {
 } CargoAnimal;
 
 // An animal's two gene copies (2 x 240 bytes, genes.h), from its object. False on a
-// build where they are not known (Windows so far) or if they do not look like genes.
+// build where they are not known or if they do not look like genes.
 bool cargo_genes(uint64_t animal, uint8_t copy_a[240], uint8_t copy_b[240]);
 
 // The game build has everything where the mod expects it (else no truck trading).
@@ -41,7 +41,7 @@ bool cargo_remove(uint32_t key);
 // Builds a packed animal in my trailer. Its name, on success, goes to name.
 bool cargo_unpack(const uint8_t *buf, int len, char name[16]);
 
-// Locations (src/cargo.c, the Mac build only so far): the game's buildings and
+// Locations (src/cargo.c; the Mac and Windows Steam builds): the game's buildings and
 // places, by the game's own index into its list of them.
 #define GAME_SCENE_UNKNOWN (-2)
 int game_scene(void); // where I am: -1 the map, an index, or GAME_SCENE_UNKNOWN

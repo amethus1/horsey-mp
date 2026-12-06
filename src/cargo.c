@@ -66,6 +66,8 @@ uintptr_t hmp_game_base(void); // hook.c
 #define AN_RECORD 0x1f8
 #define AN_AGE 0x1fc
 #define AN_MAX_AGE 0x200
+#define AN_GENES 0x2b8 // two copies of 240 genes, the second at +0xf0 (the load at +7c860
+                       // unpacks them there: +7a980)
 #else
 #define G_TRAILER 0x11f2c8
 #define G_REGISTRY 0x126658
@@ -544,15 +546,25 @@ bool cargo_unpack(const uint8_t *buf, int len, char name[16]) {
 
 // ---------------------------------------------------------------- locations
 
-// Where the player is, and taking them somewhere (Mac build only so far):
+// Where the player is, and taking them somewhere:
 //   game+0x254   the location they are in (i32): -1 the map, else an index into...
 //   game+0x448 -> the game's locations: an array of pointers (null: not in this
 //                 save), each a location object with its place on the map at +0xc
 //                 (x, y floats) and its name at +0x18 (std::string, "Race Track").
 //   +3b1a0       enter location (game, index, bool from the save): what the game
 //                 calls when the truck reaches a building on the map.
-// Its own instruction checks, so a different build turns off only this.
-#if defined(__aarch64__) && !defined(_WIN32)
+// (Mac offsets; Windows below.) On the Mac its own instruction checks, so a different
+// build turns off only this; on Windows the build check (game_build_known).
+#if defined(_WIN32)
+#define G_SCENE 0x264
+#define G_LOCS 0x458
+#define F_ENTER 0x143f20 // (game, index, bool): stores the index at +0x264 (+144310)
+#define LOC_XY 0xc
+#define LOC_NAME 0x18
+#define LOC_ANIMALS 0x130 // as in the Trailer (a location's save at +7aa10 writes it)
+#define LOCS_MAX 40
+static bool scene_ok(void) { return game_build_known(); }
+#elif defined(__aarch64__)
 #define G_SCENE 0x254
 #define G_LOCS 0x448
 #define F_ENTER 0x3b1a0
@@ -584,7 +596,9 @@ static bool scene_ok(void) {
   }
   return g_scene_ok == 1;
 }
+#endif
 
+#if defined(G_SCENE)
 static uint64_t scene_loc(int id) {
   if (id < 0 || id >= LOCS_MAX) return 0;
   uint64_t g = rd64(at(GAME_G));
@@ -605,22 +619,8 @@ bool game_scene_name(int id, char *out, size_t n) {
   out[0] = 0;
   uint64_t loc = scene_ok() ? scene_loc(id) : 0;
   if (!loc) return false;
-  // libc++'s string: a long one has its top byte's high bit set and keeps a pointer
-  // and length; a short one keeps its bytes in place and its length in the last byte
-  uint8_t s[24];
-  if (!scan_read(loc + LOC_NAME, s, sizeof s)) return false;
-  char buf[48] = {0};
-  if (s[23] & 0x80) {
-    uint64_t p, len;
-    memcpy(&p, s, 8);
-    memcpy(&len, s + 8, 8);
-    if (len >= sizeof buf || !scan_read(p, buf, (size_t)len)) return false;
-    buf[len] = 0;
-  } else {
-    if (s[23] > 22) return false;
-    memcpy(buf, s, s[23]);
-    buf[s[23]] = 0;
-  }
+  char buf[48];
+  read_str(loc + LOC_NAME, buf, sizeof buf); // libc++'s string on the Mac, MSVC's on Windows
   for (char *c = buf; *c; c++)
     if ((unsigned char)*c < 32 || (unsigned char)*c > 126) return false;
   snprintf(out, n, "%s", buf);
