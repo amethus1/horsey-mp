@@ -232,6 +232,83 @@ static void seed_save(const wchar_t *home, const wchar_t *game_dir, const wchar_
   }
 }
 
+// The whole of a file (at most 64 MB), for comparing two saves. Free it.
+static char *read_all(const wchar_t *path, size_t *n) {
+  FILE *f = _wfopen(path, L"rb");
+  if (!f) return NULL;
+  char *buf = NULL;
+  if (fseek(f, 0, SEEK_END) == 0) {
+    long len = ftell(f);
+    if (len >= 0 && len <= (64L << 20) && fseek(f, 0, SEEK_SET) == 0) {
+      buf = malloc((size_t)len + 1);
+      if (buf && fread(buf, 1, (size_t)len, f) != (size_t)len) {
+        free(buf);
+        buf = NULL;
+      }
+      *n = (size_t)len;
+    }
+  }
+  fclose(f);
+  return buf;
+}
+
+static int cmp_names(const void *a, const void *b) {
+  return wcscmp((const wchar_t *)a, (const wchar_t *)b);
+}
+
+// A copy of the save at each launch, in run\NAME\backups\save1-DATE.dat: the newest
+// BACKUPS_KEEP (default 5) kept, nothing copied when the save is as the newest backup.
+// (tools/backup_save.sh does the same on the Mac.) To go back to one: with the game
+// closed, copy it over run\NAME\save\save1.dat.
+static void backup_save(const wchar_t *run, const wchar_t *save) {
+  wchar_t src[PATHN], bk[PATHN], pat[PATHN], p[PATHN];
+  _snwprintf(src, PATHN, L"%ls\\save1.dat", save);
+  if (!exists(src)) return;
+  int keep = 5;
+  wchar_t v[16];
+  if (GetEnvironmentVariableW(L"BACKUPS_KEEP", v, 16) && _wtoi(v) > 0) keep = _wtoi(v);
+  _snwprintf(bk, PATHN, L"%ls\\backups", run);
+  CreateDirectoryW(bk, NULL);
+  enum { MAXB = 256 };
+  static wchar_t names[MAXB][64];
+  int n = 0;
+  WIN32_FIND_DATAW fd;
+  _snwprintf(pat, PATHN, L"%ls\\save1-*.dat", bk);
+  HANDLE h = FindFirstFileW(pat, &fd);
+  if (h != INVALID_HANDLE_VALUE) {
+    do {
+      if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && wcslen(fd.cFileName) < 64 && n < MAXB)
+        wcscpy(names[n++], fd.cFileName);
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+  }
+  qsort(names, (size_t)n, sizeof names[0], cmp_names); // by name: oldest first
+  bool same = false;
+  if (n) {
+    _snwprintf(p, PATHN, L"%ls\\%ls", bk, names[n - 1]);
+    size_t na = 0, nb = 0;
+    char *a = read_all(src, &na), *b = read_all(p, &nb);
+    same = a && b && na == nb && !memcmp(a, b, na);
+    free(a);
+    free(b);
+  }
+  if (!same) {
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    _snwprintf(p, PATHN, L"%ls\\save1-%04u%02u%02u-%02u%02u%02u.dat", bk, t.wYear, t.wMonth, t.wDay,
+               t.wHour, t.wMinute, t.wSecond);
+    if (CopyFileW(src, p, TRUE) && n < MAXB) {
+      wcscpy(names[n++], p + wcslen(bk) + 1);
+    } else {
+      say(L"Note: could not back up the save.");
+    }
+  }
+  for (int i = 0; i < n - keep; i++) {
+    _snwprintf(p, PATHN, L"%ls\\%ls", bk, names[i]);
+    DeleteFileW(p);
+  }
+}
+
 static bool still_running(const wchar_t *run, const wchar_t *game) {
   wchar_t p[PATHN];
   _snwprintf(p, PATHN, L"%ls\\pid", run);
@@ -327,6 +404,7 @@ int wmain(int argc, wchar_t **argv) {
     return 1;
   }
   seed_save(home, game_dir, run, save);
+  backup_save(run, save);
 
   // The Steam build for Windows has SDL3 built into Horsey.exe (no SDL3.dll next to
   // it). Its SDL then takes its functions from the library SDL3_DYNAMIC_API names:

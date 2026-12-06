@@ -29,6 +29,9 @@ If the game is not found, point the launcher at it, in a Command Prompt here:
     "Play Horsey MP.bat"
 
 Logs and screenshots: run\play\hook.log, run\play\shots\.
+Backups: each start keeps a copy of the mod's save in run\play\backups (the last five
+different ones). To go back to one, with the game closed, copy it over
+run\play\save\save1.dat.
 Another copy on the same PC (for testing): set PLAY_AS=p2 before starting it.
 
 Relay
