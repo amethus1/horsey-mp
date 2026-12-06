@@ -190,7 +190,11 @@ static void test_ranches(void) {
   profile_pick(save, sizeof save, rep, sizeof rep);
   CHECK(profile_ready());
   CHECK(!strcmp(profile_now(), "Lab"));
+#if defined(_WIN32)
+  CHECK(strstr(save, "profiles\\Lab\\save") != NULL);
+#else
   CHECK(strstr(save, "profiles/Lab/save") != NULL);
+#endif
   // Main went back to its backup, after a backup of what it was
   snprintf(path, sizeof path, "%ssave1.dat", main_dir);
   CHECK(file_has(path, "main v0"));
