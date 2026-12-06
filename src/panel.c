@@ -189,13 +189,14 @@ static void cover_add(float x, float y, float w, float h) {
   b[0] = x, b[1] = y, b[2] = x + w, b[3] = y + h;
 }
 
+static bool chat_hit(float px, float py);
 static bool covered(void) {
   float k = ui_scale(), mx = g_mouse_x / k, my = g_mouse_y / k;
   int p = g_cover_cur ^ 1;
   for (int i = 0; i < g_ncover[p]; i++)
     if (mx >= g_cover[p][i][0] && mx < g_cover[p][i][2] && my >= g_cover[p][i][1] && my < g_cover[p][i][3]) return true;
 #define IN(n) (g_mouse_x >= n##_x0 && g_mouse_x < n##_x1 && g_mouse_y >= n##_y0 && g_mouse_y < n##_y1)
-  return IN(g_panel) || IN(g_trade) || IN(g_chat) || wm_open();
+  return IN(g_panel) || IN(g_trade) || chat_hit(g_mouse_x, g_mouse_y) || wm_open();
 #undef IN
 }
 
@@ -616,9 +617,17 @@ static void field_insert(Field *f, const char *t) {
   f->s[n] = 0;
 }
 
+static Field g_chat_field;
+static void chat_paste_code(const char *text);
+
 static void field_paste(Field *f) {
   char *c = SDL_GetClipboardText();
   if (!c) return;
+  if (f == &g_chat_field && strstr(c, HORSE_CODE_TAG)) { // a horse code: shared, not typed
+    chat_paste_code(c);
+    SDL_free(c);
+    return;
+  }
   for (char *p = c; *p; p++)
     if (*p == '\n' || *p == '\r' || *p == '\t') *p = ' ';
   char *b = c;
@@ -704,19 +713,40 @@ static void field_text(const char *t) {
 // ---------------------------------------------------------------- chat
 
 // One line at a time (PK_CHAT, 96 bytes of text, sent until everyone has it), passed
-// on by the host. The last
-// lines show at the bottom of the screen for a while, and over the sender's truck
-// on the map. T (or Chat on the panel) opens the Say bar, with quick shouts.
+// on by the host. The last lines show at the bottom of the screen for a while, and over
+// the sender's truck on the map. T (or Chat on the panel) opens the Say bar, with quick
+// shouts. A horse code pasted in the Say bar, or Chat by a horse in Records: Mine,
+// shares that horse (PK_SHARE): its line says whose it is and what stands out in its
+// genes, with Copy (its code) and Add (a horse born from it joins the trailer).
 #define CHAT_LINES 6
+#define CHAT_SHOW_MS 12000
+#define SHARE_SHOW_MS 60000 // a shared horse stays longer, to have time to take it
 typedef struct {
   uint32_t id;
   char who[NAME_LEN + 1];
   char text[CHAT_LEN];
   int64_t ms;
+  // a shared horse (glen > 0): its name, its notes, the game's save of it
+  uint16_t glen;
+  bool added; // Add was pressed for it
+  char hname[NAME_LEN];
+  char top[56];    // its first notes, for the line ("" not known)
+  char notes[200]; // all of them, for the tooltip
+  uint8_t game[HORSE_GAME_MAX];
 } ChatLine;
 static ChatLine g_chat[CHAT_LINES]; // newest first
 static Field g_chat_field = {.max = 80};
 static const char *k_shouts[] = {"Go go go!", "Nice horse!", "Rematch?", "Ha ha!", "Good race!"};
+// the buttons on shared horses' lines, last frame (output px): clicks on them are the chat's
+static float g_chat_btn[CHAT_LINES][4];
+static int g_nchat_btn;
+
+static bool chat_hit(float px, float py) {
+  if (px >= g_chat_x0 && px < g_chat_x1 && py >= g_chat_y0 && py < g_chat_y1) return true;
+  for (int i = 0; i < g_nchat_btn; i++)
+    if (px >= g_chat_btn[i][0] && px < g_chat_btn[i][2] && py >= g_chat_btn[i][1] && py < g_chat_btn[i][3]) return true;
+  return false;
+}
 
 void chat_open(void) {
   if (in_session()) g_focus = &g_chat_field;
@@ -725,11 +755,36 @@ void chat_open(void) {
 static void chat_add(uint32_t id, const char *who, const char *text) {
   memmove(&g_chat[1], &g_chat[0], sizeof g_chat[0] * (CHAT_LINES - 1));
   ChatLine *c = &g_chat[0];
+  memset(c, 0, sizeof *c);
   c->id = id;
   snprintf(c->who, sizeof c->who, "%s", who);
   snprintf(c->text, sizeof c->text, "%s", text);
   c->ms = now_ms();
   hmp_log("chat: %s: %s", c->who, c->text);
+}
+
+// What stands out in a checked save's genes: the first two notes, and all of them.
+static void share_notes(const uint8_t *g, char *top, size_t tn, char *all, size_t an) {
+  top[0] = all[0] = 0;
+  if (!genes_ready()) return;
+  uint8_t a[GENES_N], b[GENES_N], card[CARD_GENES];
+  char t[CARD_GENES][24];
+  horse_genes(g, a, b);
+  genes_card(a, b, card);
+  int n = genes_traits(card, t, CARD_GENES);
+  for (int i = 0; i < n && i < 2; i++) snprintf(top + strlen(top), tn - strlen(top), "%s%s", i ? ", " : "", t[i]);
+  genes_line(card, all, an);
+}
+
+static void chat_share_add(uint32_t id, const char *who, const char *name, const uint8_t *g, int len) {
+  char t[CHAT_LEN];
+  snprintf(t, sizeof t, "shared %s", name); // (over their truck on the map)
+  chat_add(id, who, t);
+  ChatLine *c = &g_chat[0];
+  snprintf(c->hname, sizeof c->hname, "%s", name);
+  c->glen = (uint16_t)len;
+  memcpy(c->game, g, (size_t)len);
+  share_notes(g, c->top, sizeof c->top, c->notes, sizeof c->notes);
 }
 
 void chat_send(const char *text) {
@@ -743,6 +798,39 @@ void chat_send(const char *text) {
   chat_add(g_me.id, g_me.name, body);
 }
 
+// A horse into the chat, for everyone in the game.
+static bool share_send(const char *name, const uint8_t *g, int len) {
+  static int64_t last;
+  static uint8_t body[SHARE_MAX], back[HORSE_GAME_MAX];
+  char nm[NAME_LEN], why[120];
+  if (!in_session()) {
+    toast(2, "Join a game to share a horse in the chat");
+    return false;
+  }
+  if (now_ms() - last < 1000) return false;
+  int n = share_pack(name, g, len, body, (int)sizeof body);
+  if (!n || !share_unpack(body, n, nm, back, (int)sizeof back, why, sizeof why)) { // (the name, as others see it)
+    toast(2, "%s could not be shared", name);
+    return false;
+  }
+  last = now_ms();
+  send_sure(0, PK_SHARE, body, (size_t)n);
+  chat_share_add(g_me.id, g_me.name, nm, g, len);
+  return true;
+}
+
+// Text with a horse code, pasted in the Say bar: the horse goes to the chat.
+static void chat_paste_code(const char *text) {
+  uint8_t g[HORSE_GAME_MAX];
+  char name[16], why[120];
+  int len = horse_decode(text, name, g, (int)sizeof g, why, sizeof why);
+  if (!len) {
+    toast(2, "That horse code: %s", why);
+    return;
+  }
+  if (share_send(name, g, len)) g_focus = NULL; // shared: the Say bar closes
+}
+
 void on_chat(const Hdr *h, const uint8_t *body, int len) {
   if (len != CHAT_LEN) return;
   char text[CHAT_LEN];
@@ -752,6 +840,16 @@ void on_chat(const Hdr *h, const uint8_t *body, int len) {
     if ((unsigned char)*p < ' ' || (unsigned char)*p > '~') *p = '?';
   const Info *p = player(h->from);
   chat_add(h->from, p ? p->name : "someone", text);
+  sound_chime(CHIME_CHAT);
+}
+
+void on_share(const Hdr *h, const uint8_t *body, int len) {
+  static uint8_t g[HORSE_GAME_MAX];
+  char nm[NAME_LEN], why[120];
+  int n = share_unpack(body, len, nm, g, (int)sizeof g, why, sizeof why);
+  if (!n) return; // (the session checked it already)
+  const Info *p = player(h->from);
+  chat_share_add(h->from, p ? p->name : "someone", nm, g, n);
   sound_chime(CHIME_CHAT);
 }
 
@@ -771,17 +869,76 @@ static void chat_update(void) {
   }
 }
 
+static float copy_w(void);
+static bool copy_button(float x, float y, const char *what, bool enabled);
+static bool add_horse_raw(const char *name, const uint8_t *g, int len, const char *from);
+
+// A shared horse's line: who, the horse (its genes by the mouse), what stands out, then
+// Copy and Add. Returns its width.
+static float share_line(ChatLine *c, float x, float y, float maxw) {
+  float cw = copy_w(), aw = ui_text_w(8, "Added") + 10, bw = cw + 3 + (g_horse_codes ? aw + 3 : 0);
+  float tw = maxw - bw - 6;
+  if (tw < 60) tw = 60;
+  float nx = x + ui_text(x, y, 8, c->id == g_me.id ? C_GREEN : C_BLUE, "%s", c->who);
+  nx += ui_text(nx, y, 8, C_INK, " shared ");
+  float hx = nx, hw = ui_text_w(8, c->hname);
+  if (hx + hw > x + tw) hw = x + tw - hx;
+  ui_text_fit(hx, y, 8, C_INK, hw, "%s", c->hname);
+  ui_rect(hx, y + 9, hw, 1, C_INK);
+  float ex = hx + hw;
+  if (c->top[0] && ex + 20 < x + tw) {
+    char t[64];
+    snprintf(t, sizeof t, "(%s)", c->top);
+    float w = ui_text_w(8, t) + 4;
+    if (ex + w > x + tw) w = x + tw - ex;
+    ui_text_fit(ex + 4, y, 8, C_DIM, w - 4, "%s", t);
+    ex += w;
+  }
+  if (ui_hover(hx, y - 2, hw, 12))
+    ui_tooltip("%s, shared by %s. Genes: %s.", c->hname, c->who, c->notes[0] ? c->notes : "not known (no genes.xml)");
+  float bx = ex + 6, by = y - 2;
+  static char s_what[40]; // copy_button compares it later
+  char what[40];
+  snprintf(what, sizeof what, "chat:%lld", (long long)c->ms);
+  if (copy_button(bx, by, what, true)) {
+    char code[HORSE_CODE_MAX + 1];
+    if (horse_encode(c->hname, c->game, c->glen, code, sizeof code) && SDL_SetClipboardText(code)) {
+      snprintf(s_what, sizeof s_what, "%s", what);
+      g_copied_ms = now_ms();
+      g_copied_what = s_what;
+      toast(1, "%s's code is copied: paste it anywhere", c->hname);
+    } else {
+      toast(2, "Could not copy %s's code", c->hname);
+    }
+  }
+  if (ui_hover(bx, by, cw, 13)) ui_tooltip("Copies %s's code, to paste anywhere (a chat, or Paste a code).", c->hname);
+  float k = ui_scale();
+  if (g_nchat_btn < CHAT_LINES) {
+    float *r = g_chat_btn[g_nchat_btn++];
+    r[0] = bx * k, r[1] = by * k, r[2] = (bx + bw) * k, r[3] = (by + 13) * k;
+  }
+  if (g_horse_codes) {
+    if (ui_button(bx + cw + 3, by, aw, 13, c->added ? "Added" : "Add", false, !c->added) &&
+        add_horse_raw(c->hname, c->game, c->glen, c->who))
+      c->added = true;
+    if (ui_hover(bx + cw + 3, by, aw, 13))
+      ui_tooltip("A horse born from %s's genes joins your trailer (%s keeps theirs).", c->hname, c->who);
+  }
+  return bx + bw - x;
+}
+
 // The chat lines at the bottom of the screen, and the Say bar while typing (T).
 static void draw_chat(SDL_Renderer *r, bool click) {
   g_chat_x0 = g_chat_y0 = g_chat_x1 = g_chat_y1 = 0;
+  g_nchat_btn = 0;
   bool typing = g_focus == &g_chat_field;
   int64_t now = now_ms();
   int show = 0;
   for (int i = 0; i < CHAT_LINES; i++)
-    if (g_chat[i].ms && (typing || now - g_chat[i].ms < 12000)) show = i + 1;
+    if (g_chat[i].ms && (typing || now - g_chat[i].ms < (g_chat[i].glen ? SHARE_SHOW_MS : CHAT_SHOW_MS))) show = i + 1;
   if (!show && !typing) return;
   ui_mouse(g_mouse_x, g_mouse_y);
-  ui_begin(r, g_out_w, g_out_h, click && typing, g_click_x, g_click_y);
+  ui_begin(r, g_out_w, g_out_h, click, g_click_x, g_click_y);
   float W = ui_width(), bw = 18; // wide enough for every quick shout
   for (size_t i = 0; i < sizeof k_shouts / sizeof k_shouts[0]; i++) bw += ui_text_w(8, k_shouts[i]) + 11;
   if (bw < 330) bw = 330;
@@ -807,6 +964,8 @@ static void draw_chat(SDL_Renderer *r, bool click) {
       g_chat_field.entered = true;
       g_focus = NULL;
     }
+    if (ui_hover(x + 24, y, bw - 84, 14) && g_horse_codes)
+      ui_tooltip("Paste a horse code here (it starts %s) to share that horse with everyone.", HORSE_CODE_TAG);
     ui_area(bx0, by0, bw, bh); // a click in the bar stays in it
     g_chat_x0 = bx0 * ui_scale();
     g_chat_y0 = by0 * ui_scale();
@@ -815,12 +974,22 @@ static void draw_chat(SDL_Renderer *r, bool click) {
     y = by0 - 2;
   }
   for (int i = 0; i < show; i++) {
-    const ChatLine *c = &g_chat[i];
+    ChatLine *c = &g_chat[i];
+    float maxw = W - x - 10;
+    if (c->glen) { // a shared horse: a little taller, for its buttons
+      y -= 15;
+      float w = ui_text_w(8, c->who) + ui_text_w(8, " shared ") + ui_text_w(8, c->hname) + 10 + copy_w() +
+                (g_horse_codes ? ui_text_w(8, "Added") + 13 : 0) + (c->top[0] ? ui_text_w(8, c->top) + 14 : 0);
+      if (w > maxw) w = maxw;
+      ui_rect(x - 4, y - 3, w + 8, 15, (Rgba){252, 250, 240, 225});
+      share_line(c, x, y, maxw);
+      continue;
+    }
     y -= 13;
     char line[160];
     snprintf(line, sizeof line, "%s: %s", c->who, c->text);
     float w = ui_text_w(8, line);
-    if (w > W - x - 10) w = W - x - 10;
+    if (w > maxw) w = maxw;
     ui_rect(x - 4, y - 2, w + 8, 12, (Rgba){252, 250, 240, 210});
     float nw = ui_text(x, y, 8, c->id == g_me.id ? C_GREEN : C_BLUE, "%s:", c->who);
     ui_text_fit(x + nw + 4, y, 8, C_INK, w - nw - 4, "%s", c->text);
@@ -1467,26 +1636,39 @@ static void share_horse(uint32_t key, const char *what) {
   hmp_log("panel: shared %s (%d bytes)", name, len);
 }
 
-// A code (or a file's text) into my trailer.
-static void add_horse(const char *text, const char *from) {
-  uint8_t g[HORSE_GAME_MAX];
-  char name[16], got[16], why[120];
+// A checked save of a horse into my trailer (a new horse born from it).
+static bool add_horse_raw(const char *name, const uint8_t *g, int len, const char *from) {
+  char got[16], why[120];
   CargoAnimal c[CARGO_MAX];
-  int len = horse_decode(text, name, g, (int)sizeof g, why, sizeof why);
-  if (!len) {
-    toast(2, "%s: %s", from, why);
-    return;
-  }
   if (cargo_list(c, CARGO_MAX) >= CARGO_MAX) {
     toast(2, "Your trailer is full (%d): make room first", CARGO_MAX);
-    return;
+    return false;
   }
   if (!cargo_import(name, g, len, got, why, sizeof why)) {
     toast(2, "%s could not join your trailer: %s", name, why);
-    return;
+    return false;
   }
   toast(1, "%s is in your trailer", got);
   hmp_log("panel: added %s from %s", got, from);
+  return true;
+}
+
+// A code (or a file's text) into my trailer.
+static void add_horse(const char *text, const char *from) {
+  uint8_t g[HORSE_GAME_MAX];
+  char name[16], why[120];
+  int len = horse_decode(text, name, g, (int)sizeof g, why, sizeof why);
+  if (!len) toast(2, "%s: %s", from, why);
+  else add_horse_raw(name, g, len, from);
+}
+
+// A horse of mine into the chat (Records: Mine, Chat).
+static void share_chat(uint32_t key) {
+  uint8_t g[HORSE_GAME_MAX];
+  char name[16];
+  int len = cargo_save_of(key, name, g, (int)sizeof g);
+  if (len <= 0) toast(2, "Could not share that horse");
+  else share_send(name, g, len);
 }
 
 static void files_read(void) {
@@ -1600,11 +1782,14 @@ static void roster_read(void) {
 
 static float roster_rows(float x, float y, float w, Rgba hc) {
   roster_read();
+  // sharing: Chat and Copy on the right, the speed where the age was (the age by the mouse)
+  bool share = g_sharing && g_horse_codes;
+  float sx = share ? x + 160 : x + 196;
   ui_text(x, y, 8, hc, "Horse");
   ui_text(x + 84, y, 8, hc, "Where");
-  ui_text(x + 160, y, 8, hc, "Age");
-  ui_text(x + 196, y, 8, hc, "Speed");
-  ui_text(x + 244, y, 8, hc, "Best");
+  if (!share) ui_text(x + 160, y, 8, hc, "Age");
+  ui_text(sx, y, 8, hc, "Speed");
+  if (!share) ui_text(x + 244, y, 8, hc, "Best");
   y += 11;
   if (!g_nroster) {
     ui_text_fit(x, y, 8, C_DIM, w, "No horses in your trailer or left in a place.");
@@ -1617,22 +1802,29 @@ static float roster_rows(float x, float y, float w, Rgba hc) {
     row_bg(x, y, w, i, false);
     ui_text_fit(x, y, 8, C_INK, 80, "%s", a->name);
     ui_text_fit(x + 84, y, 8, r->r.place < 0 ? C_BLUE : C_DIM, 72, "%s", r->place);
-    if (a->age == 255) ui_text(x + 160, y, 8, C_DIM, "-");
+    if (share) {
+    } else if (a->age == 255) ui_text(x + 160, y, 8, C_DIM, "-");
     else if (a->max_age == 255) ui_text(x + 160, y, 8, C_INK, "%d", a->age);
     else ui_text(x + 160, y, 8, left <= 2 ? C_RED : C_INK, "%d/%d", a->age, a->max_age);
     // "Speed x1.33, Long legs": the speed in its column, the rest by the mouse
-    if (!strncmp(r->genes, "Speed x", 7)) ui_text_fit(x + 196, y, 8, C_INK, 44, "x%.4s", r->genes + 7);
-    else ui_text(x + 196, y, 8, C_DIM, "-");
-    if (g_sharing && g_horse_codes) {
+    if (!strncmp(r->genes, "Speed x", 7)) ui_text_fit(sx, y, 8, C_INK, 44, "x%.4s", r->genes + 7);
+    else ui_text(sx, y, 8, C_DIM, "-");
+    float chat_w = ui_text_w(8, "Chat") + 10, share_w = copy_w() + 3 + chat_w;
+    if (share) {
       char what[40];
       snprintf(what, sizeof what, "code:%08x", a->key);
+      if (ui_button(x + w - share_w, y - 2, chat_w, 13, "Chat", false, in_session())) share_chat(a->key);
+      if (ui_hover(x + w - share_w, y - 2, chat_w, 13))
+        ui_tooltip(in_session() ? "Share %s in the chat: everyone in the game sees it, with Copy and Add."
+                                : "Share %s in the chat, once you are in a game.",
+                   a->name);
       if (copy_button(x + w - copy_w(), y - 2, what, true)) share_horse(a->key, what);
     } else if (r->best >= 0) {
       ui_text(x + 244, y, 8, C_INK, "%.2fs", r->best / 60.0);
     } else {
       ui_text(x + 244, y, 8, C_DIM, "-");
     }
-    if (ui_hover(x, y - 2, g_sharing ? w - copy_w() - 2 : w, 12)) {
+    if (ui_hover(x, y - 2, share ? w - share_w - 2 : w, 12)) {
       char age[48] = "age not known";
       if (a->age != 255 && a->max_age != 255)
         snprintf(age, sizeof age, "%d days old, %d left", a->age, left > 0 ? left : 0);
@@ -2317,7 +2509,7 @@ void panel_frame(SDL_Renderer *r, bool view) {
   bool click = g_click;
   float qx = g_click_x, qy = g_click_y;
 #define CLICK_IN(n) (qx >= n##_x0 && qx < n##_x1 && qy >= n##_y0 && qy < n##_y1)
-  bool click_chat = click && CLICK_IN(g_chat);
+  bool click_chat = click && chat_hit(qx, qy);
   bool click_trade = click && !click_chat && CLICK_IN(g_trade);
   bool click_below = click && !click_chat && !click_trade;
   bool click_panel = click_below && CLICK_IN(g_panel);
@@ -2408,7 +2600,7 @@ bool mp_event(const SDL_Event *e) {
     float py = e->button.y * (float)g_out_h / (float)(g_win_h ? g_win_h : 1);
     g_mouse_x = px;
     g_mouse_y = py;
-    bool in_chat = px >= g_chat_x0 && px < g_chat_x1 && py >= g_chat_y0 && py < g_chat_y1;
+    bool in_chat = chat_hit(px, py); // the Say bar, or a shared horse's buttons
     // a click anywhere else ends typing (a click on a field takes it again)
     if (e->type == SDL_EVENT_MOUSE_BUTTON_DOWN && !in_chat) g_focus = NULL;
     bool inside = in_chat || (px >= g_panel_x0 && px < g_panel_x1 && py >= g_panel_y0 && py < g_panel_y1) ||

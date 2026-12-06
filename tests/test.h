@@ -47,6 +47,9 @@ extern uint8_t t_beacon[256];
 extern int t_beacon_len, t_find_open;
 void t_find_push(const void *data, int len, uint32_t ip, uint16_t port);
 
+// test_codes.c: the game's save of a common horse, as the game writes it. Returns its length.
+int t_horse_save(uint8_t *p);
+
 void test_race(void);
 void test_map(void);
 void test_mp(void);

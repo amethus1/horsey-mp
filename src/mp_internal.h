@@ -307,6 +307,7 @@ extern float g_mouse_x, g_mouse_y;
 void chat_send(const char *text);
 void chat_open(void);
 void on_chat(const Hdr *h, const uint8_t *body, int len);
+void on_share(const Hdr *h, const uint8_t *body, int len); // PK_SHARE, checked (proto.h)
 const char *chat_recent(uint32_t id);
 float separator(float x, float y, float w);
 extern bool g_off_panel;

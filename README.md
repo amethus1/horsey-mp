@@ -423,6 +423,12 @@ days left*).
   your trailer; *Files* lists the `.horse` files in that folder to add. Every code is
   checked against what the game's loader handles safely before the game sees it.
   *Options: Horse codes: off* hides all of it.
+- **Horses in the chat**: in a game, *Chat* by a horse (next to *Copy*), or pasting a
+  horse code into the Say bar, shares that horse with everyone. Its line reads
+  "Alice shared Hippie (Speed x1.00, Weak legs)" with *Copy* (its code) and *Add* (a
+  horse born from it joins your trailer); the mouse over its name shows all its genes.
+  It travels as `PK_SHARE`, the name and the game's save of the horse, and every player,
+  the host too, checks that save before keeping it or passing it on.
 - **Ranches**: *Options: Ranch* keeps more than one save. *Main* is the copy's own save;
   *New* makes another ranch (a copy of this one, or empty: the game then starts a new
   ranch), and *Play next* picks the one the next start plays (*Quit game* is there too).

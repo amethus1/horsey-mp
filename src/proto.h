@@ -2,7 +2,8 @@
 // packed. Players need the same PROTO_VERSION to see each other: change it with any
 // change to these structs or to what a packet means.
 #pragma once
-#include "cargo.h" // ITEMS
+#include "cargo.h"     // ITEMS
+#include "horsecode.h" // HORSE_GAME_MAX
 #include "net.h"   // NetAddr
 #include "race.h"  // MY_MAX_HORSES, RACE_LANES, Rgba
 
@@ -14,18 +15,30 @@
 #define DEFAULT_PORT 47800
 
 enum { PH_LOBBY = 0, PH_COUNTDOWN, PH_RACING, PH_RESULTS };
-enum { PK_INFO = 1, PK_STATE, PK_PING, PK_PONG, PK_POSE, PK_BYE, PK_TRUCK, PK_CARGO, PK_ANIMAL, PK_GOT, PK_CHAT, PK_LOAN, PK_ACK };
-#define PROTO_VERSION 14 // players need the same mod version to see each other
+enum { PK_INFO = 1, PK_STATE, PK_PING, PK_PONG, PK_POSE, PK_BYE, PK_TRUCK, PK_CARGO, PK_ANIMAL, PK_GOT, PK_CHAT, PK_LOAN, PK_ACK, PK_SHARE };
+#define PROTO_VERSION 15 // players need the same mod version to see each other
 #define CHAT_LEN 96 // PK_CHAT: one line of text, ended by a 0
 
-// Messages that must arrive (PK_CHAT, PK_LOAN) start with this: who it is for (0 =
+// PK_SHARE: a horse shared in the chat, to everyone (a sure message, passed on by the
+// host like a line of chat): its name (NAME_LEN bytes, ended by a 0), the length of the
+// game's save of it (u16) and that save (up to HORSE_GAME_MAX bytes). Whoever it
+// reaches, the host too, checks the save (horse_check) before keeping it or passing it on.
+#define SHARE_HDR (NAME_LEN + 2)
+#define SHARE_MAX (SHARE_HDR + HORSE_GAME_MAX)
+// The body for a horse: its length (0: the save does not pass horse_check, or no room).
+int share_pack(const char *name, const uint8_t *game, int len, uint8_t *out, int cap);
+// A body as it came: the save's length (0: not a good one; why says what is wrong), the
+// name (printable, never empty) and the save, checked.
+int share_unpack(const uint8_t *in, int len, char name[NAME_LEN], uint8_t *game, int cap, char *why, size_t why_n);
+
+// Messages that must arrive (PK_CHAT, PK_LOAN, PK_SHARE) start with this: who it is for (0 =
 // everyone) and the sender's number for it. Each player it reaches answers PK_ACK with
 // the same header (to = the sender), and the sender sends it again until they have.
 typedef struct __attribute__((packed)) {
   uint32_t to;
   uint32_t msg;
 } SureHdr;
-#define SURE_BODY CHAT_LEN // the most a sure message carries after its header
+#define SURE_BODY SHARE_MAX // the most a sure message carries after its header
 
 typedef struct __attribute__((packed)) {
   uint32_t magic;

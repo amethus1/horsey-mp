@@ -3,13 +3,14 @@
 #include "hmp.h"
 #include "plat.h"
 #include "profile.h"
+#include "proto.h"
 #include "test.h"
 
 #include <stdlib.h>
 #include <string.h>
 
 // The game's save of a common horse, as the game writes it (295 bytes).
-static int make_save(uint8_t *p) {
+int t_horse_save(uint8_t *p) {
   int o = 0;
   for (int i = 0; i < 240; i++) p[o++] = (uint8_t)((1 + (int)t_below(4)) | (1 + (int)t_below(4)) << 3);
   int64_t id = 0x1234567;
@@ -30,7 +31,7 @@ static int make_save(uint8_t *p) {
 
 static void test_code_round_trip(void) {
   uint8_t g[HORSE_GAME_MAX], back[HORSE_GAME_MAX];
-  int len = make_save(g);
+  int len = t_horse_save(g);
   CHECK_EQ_INT(len, 295);
   char why[120];
   CHECK(horse_check(g, len, why, sizeof why));
@@ -72,7 +73,7 @@ static void test_code_round_trip(void) {
 static void test_code_checks(void) {
   uint8_t g[HORSE_GAME_MAX + 16];
   char why[120];
-  int len = make_save(g);
+  int len = t_horse_save(g);
   // what the game's loader would not handle: each turned away
   struct {
     int at, size;
@@ -251,8 +252,81 @@ static void test_ranches(void) {
   CHECK(profile_restore_waiting()[0] == 0);
 }
 
+// PK_SHARE's body: a horse's name and the game's save of it, checked on the way in.
+static void test_share_body(void) {
+  uint8_t g[HORSE_GAME_MAX], back[HORSE_GAME_MAX], body[SHARE_MAX + 64];
+  char name[NAME_LEN], why[120];
+  int len = t_horse_save(g);
+  CHECK((int)(sizeof(Hdr) + sizeof(SureHdr)) + SHARE_MAX <= WIRE_MAX); // one packet
+  CHECK(SURE_BODY >= SHARE_MAX && SURE_BODY >= CHAT_LEN);
+  int n = share_pack("Pip Pip Cheerio", g, len, body, (int)sizeof body);
+  CHECK_EQ_INT(n, SHARE_HDR + len);
+  CHECK_EQ_INT(share_unpack(body, n, name, back, (int)sizeof back, why, sizeof why), len);
+  CHECK(!memcmp(back, g, (size_t)len));
+  CHECK(!strcmp(name, "Pip Pip Cheerio"));
+  // the name: cut to fit, made printable, never empty
+  n = share_pack("A name far too long for it", g, len, body, (int)sizeof body);
+  CHECK_EQ_INT(share_unpack(body, n, name, back, (int)sizeof back, why, sizeof why), len);
+  CHECK_EQ_INT((int)strlen(name), NAME_LEN - 1);
+  n = share_pack("", g, len, body, (int)sizeof body);
+  body[0] = 0;
+  CHECK_EQ_INT(share_unpack(body, n, name, back, (int)sizeof back, why, sizeof why), len);
+  CHECK(!strcmp(name, "Horse"));
+  n = share_pack("ok", g, len, body, (int)sizeof body);
+  body[1] = '\n';
+  body[3] = 'x'; // after the 0: not part of the name
+  CHECK_EQ_INT(share_unpack(body, n, name, back, (int)sizeof back, why, sizeof why), len);
+  CHECK(!strcmp(name, "o?"));
+  // nothing that is not a good save goes out
+  CHECK_EQ_INT(share_pack("x", g, 0, body, (int)sizeof body), 0);
+  CHECK_EQ_INT(share_pack("x", g, HORSE_GAME_MAX + 1, body, (int)sizeof body), 0);
+  CHECK_EQ_INT(share_pack("x", g, len, body, SHARE_HDR + len - 1), 0); // no room
+  CHECK_EQ_INT(share_pack("x", NULL, len, body, (int)sizeof body), 0);
+  uint8_t bad[HORSE_GAME_MAX];
+  memcpy(bad, g, (size_t)len);
+  bad[7] = 0; // a gene byte no allele makes
+  CHECK_EQ_INT(share_pack("x", bad, len, body, (int)sizeof body), 0);
+  // ... or comes in: lengths that do not add up, a damaged save
+  n = share_pack("ok", g, len, body, (int)sizeof body);
+  CHECK_EQ_INT(share_unpack(body, n - 1, name, back, (int)sizeof back, why, sizeof why), 0);
+  CHECK_EQ_INT(share_unpack(body, n + 1, name, back, (int)sizeof back, why, sizeof why), 0);
+  CHECK_EQ_INT(share_unpack(body, SHARE_HDR - 1, name, back, (int)sizeof back, why, sizeof why), 0);
+  CHECK_EQ_INT(share_unpack(NULL, n, name, back, (int)sizeof back, why, sizeof why), 0);
+  CHECK_EQ_INT(share_unpack(body, n, name, back, len - 1, why, sizeof why), 0); // no room
+  uint16_t zero = 0;
+  memcpy(body + NAME_LEN, &zero, 2);
+  CHECK_EQ_INT(share_unpack(body, SHARE_HDR, name, back, (int)sizeof back, why, sizeof why), 0);
+  n = share_pack("ok", g, len, body, (int)sizeof body);
+  body[SHARE_HDR + 3] = 0xff;
+  CHECK_EQ_INT(share_unpack(body, n, name, back, (int)sizeof back, why, sizeof why), 0);
+  CHECK(why[0] != 0);
+  // noise, and damaged good bodies: whatever comes out passed horse_check
+  int iters = t_fuzz_iters(), passed = 0, unsafe = 0;
+  for (int it = 0; it < iters; it++) {
+    int bl;
+    if (it % 2) {
+      bl = share_pack("Fuzz", g, len, body, (int)sizeof body);
+      for (int k = 0, nk = 1 + (int)t_below(3); k < nk; k++) body[t_below((uint32_t)bl)] = (uint8_t)t_rand();
+      if (t_below(8) == 0) bl = (int)t_below((uint32_t)bl + 8);
+    } else {
+      bl = (int)t_below(sizeof body);
+      t_fill(body, (size_t)bl);
+    }
+    memset(back, 0xee, sizeof back);
+    int got = share_unpack(body, bl, name, back, (int)sizeof back, why, sizeof why);
+    if (!got) continue;
+    passed++;
+    unsafe += got > HORSE_GAME_MAX || !horse_check(back, got, why, sizeof why) || !name[0] ||
+              strlen(name) >= NAME_LEN;
+    for (const char *q = name; *q; q++) unsafe += *q < ' ' || *q > '~';
+  }
+  CHECK_EQ_INT(unsafe, 0);
+  CHECK(passed > 0);
+}
+
 void test_codes(void) {
   test_code_round_trip();
+  test_share_body();
   test_code_checks();
   test_ranches();
 }

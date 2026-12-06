@@ -828,7 +828,7 @@ static void fuzz_receive(void) {
         }
     }
     uint32_t from = 2 + t_below(3);
-    int type = 1 + (int)t_below(PK_ACK + 1);
+    int type = 1 + (int)t_below(PK_SHARE + 1);
     Hdr h = {MAGIC, (uint8_t)type, PROTO_VERSION, 0, from, (uint32_t)it};
     memcpy(pk, &h, sizeof h);
     uint8_t *body = pk + sizeof h;
@@ -840,8 +840,16 @@ static void fuzz_receive(void) {
             : (int)t_below(64);
       t_fill(body, (size_t)len);
       if (type == PK_INFO) memcpy(body + offsetof(Info, id), &from, 4);
-      if ((type == PK_ANIMAL || type == PK_GOT || type == PK_LOAN || type == PK_ACK || type == PK_CHAT) && len >= 4) {
-        uint32_t to = type == PK_CHAT && t_below(2) ? 0 : me;
+      if (type == PK_SHARE) { // a good horse, sometimes damaged
+        static uint8_t g[HORSE_GAME_MAX];
+        int gl = t_horse_save(g);
+        len = (int)sizeof(SureHdr) + share_pack("Fuzzy", g, gl, body + sizeof(SureHdr), SHARE_MAX);
+        if (t_below(2)) body[sizeof(SureHdr) + t_below((uint32_t)(len - (int)sizeof(SureHdr)))] = (uint8_t)t_rand();
+      }
+      if ((type == PK_ANIMAL || type == PK_GOT || type == PK_LOAN || type == PK_ACK || type == PK_CHAT ||
+           type == PK_SHARE) &&
+          len >= 4) {
+        uint32_t to = (type == PK_CHAT || type == PK_SHARE) && t_below(2) ? 0 : me;
         memcpy(body, &to, 4);
       }
       break;
@@ -867,6 +875,53 @@ static void fuzz_receive(void) {
     for (int i = 0; i < MP_MAX; i++) insane += g_slot[i].used && !info_ok(&g_slot[i].info);
   }
   CHECK_EQ_INT(insane, 0);
+  g_mode = MODE_OFF;
+  memset(g_slot, 0, sizeof g_slot);
+  memset(&g_st, 0, sizeof g_st);
+}
+
+// A horse shared in the chat, at the host: a good one is answered, passed on to the
+// others and shown; a damaged one goes no further.
+static void test_share_at_host(void) {
+  const uint32_t me = 1;
+  memset(g_slot, 0, sizeof g_slot);
+  memset(&g_st, 0, sizeof g_st);
+  g_me.id = me;
+  g_mode = MODE_HOST;
+  g_host_addr.ip = t_net_from_ip;
+  g_host_addr.port = t_net_from_port;
+  for (uint32_t id = 2; id <= 3; id++) {
+    Slot *sl = &g_slot[id - 2];
+    sl->used = true;
+    sl->info.id = id;
+    snprintf(sl->info.name, sizeof sl->info.name, "P%u", id);
+    sl->addr = g_host_addr;
+    g_st.p[g_st.n++] = sl->info;
+  }
+  static uint8_t pk[2048], g[HORSE_GAME_MAX];
+  int gl = t_horse_save(g);
+  for (int pass = 0; pass < 2; pass++) {
+    bool damaged = pass == 1;
+    Hdr h = {MAGIC, PK_SHARE, PROTO_VERSION, 0, 2, 100u + (uint32_t)pass};
+    SureHdr sh = {0, 500u + (uint32_t)pass};
+    memcpy(pk, &h, sizeof h);
+    memcpy(pk + sizeof h, &sh, sizeof sh);
+    uint8_t *b = pk + sizeof h + sizeof sh;
+    int bl = share_pack(damaged ? "Broken" : "Dobbin", g, gl, b, SHARE_MAX);
+    CHECK(bl > 0);
+    if (damaged) b[SHARE_HDR + 2] = 0; // a gene byte no allele makes
+    int sent = t_net_sent;
+    t_net_push(pk, (int)(sizeof h + sizeof sh) + bl);
+    t_ticks_ns += 16000000;
+    receive(now_ms());
+    if (!damaged) {
+      CHECK_EQ_INT(t_net_sent - sent, 2); // the answer to P2, and P3's copy
+      CHECK(!strcmp(chat_recent(2), "shared Dobbin"));
+    } else {
+      CHECK_EQ_INT(t_net_sent - sent, 0);
+      CHECK(!strcmp(chat_recent(2), "shared Dobbin")); // still the good one
+    }
+  }
   g_mode = MODE_OFF;
   memset(g_slot, 0, sizeof g_slot);
   memset(&g_st, 0, sizeof g_st);
@@ -1016,5 +1071,6 @@ void test_mp(void) {
   test_payout();
   fuzz_state();
   fuzz_animal_pieces();
+  test_share_at_host();
   fuzz_receive();
 }

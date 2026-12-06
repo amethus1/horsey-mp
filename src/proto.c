@@ -376,3 +376,39 @@ const char *place_text(const char *name) {
   snprintf(out, sizeof out, "%s%.*s", the ? "the " : "", (int)(sizeof out - 5), name);
   return out;
 }
+
+// ---------------------------------------------------------------- a shared horse
+
+int share_pack(const char *name, const uint8_t *game, int len, uint8_t *out, int cap) {
+  char why[8];
+  if (!game || len <= 0 || len > HORSE_GAME_MAX || cap < SHARE_HDR + len || !horse_check(game, len, why, sizeof why))
+    return 0;
+  memset(out, 0, SHARE_HDR);
+  snprintf((char *)out, NAME_LEN, "%s", name ? name : "");
+  uint16_t n = (uint16_t)len;
+  memcpy(out + NAME_LEN, &n, 2);
+  memcpy(out + SHARE_HDR, game, (size_t)len);
+  return SHARE_HDR + len;
+}
+
+int share_unpack(const uint8_t *in, int len, char name[NAME_LEN], uint8_t *game, int cap, char *why, size_t why_n) {
+  if (why_n) why[0] = 0;
+  uint16_t n = 0;
+  if (!in || len < SHARE_HDR) {
+    snprintf(why, why_n, "too short");
+    return 0;
+  }
+  memcpy(&n, in + NAME_LEN, 2);
+  if (!n || n > HORSE_GAME_MAX || n > cap || len != SHARE_HDR + n) {
+    snprintf(why, why_n, "the length does not add up");
+    return 0;
+  }
+  if (!horse_check(in + SHARE_HDR, n, why, why_n)) return 0;
+  memcpy(name, in, NAME_LEN);
+  name[NAME_LEN - 1] = 0;
+  for (char *p = name; *p; p++)
+    if ((unsigned char)*p < ' ' || (unsigned char)*p > '~') *p = '?';
+  if (!name[0]) snprintf(name, NAME_LEN, "Horse");
+  memcpy(game, in + SHARE_HDR, n);
+  return n;
+}

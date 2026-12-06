@@ -331,17 +331,27 @@ void receive(int64_t now) {
           if (g_slot[i].used && !g_slot[i].local && g_slot[i].info.id != h.from)
             net_send(&g_slot[i].addr, buf, (size_t)n);
       break;
-    case PK_CHAT: // a line someone said, or (PK_LOAN) a lender asking for their animal back
-    case PK_LOAN:
+    case PK_CHAT: // a line someone said, or (PK_LOAN) a lender asking for their animal back,
+    case PK_LOAN: // or (PK_SHARE) a horse shared in the chat
+    case PK_SHARE:
       if (len >= (int)sizeof(SureHdr)) {
         SureHdr sh;
         memcpy(&sh, body, sizeof sh);
+        if (h.type == PK_SHARE) { // checked before it is kept or passed on
+          char nm[NAME_LEN], why[120];
+          static uint8_t g[HORSE_GAME_MAX];
+          if (!share_unpack(body + sizeof sh, len - (int)sizeof sh, nm, g, (int)sizeof g, why, sizeof why)) {
+            hmp_log("mp: a shared horse from %u turned away: %s", h.from, why);
+            break;
+          }
+        }
         if (sh.to == 0 && g_mode == MODE_HOST) relay_all(&h, buf, n);
         if (sh.to == 0 || sh.to == g_me.id) {
           if (!sure_first(&h, &sh)) break; // a copy sent again: answered, not acted on
           const uint8_t *b = body + sizeof sh;
           int bl = len - (int)sizeof sh;
           if (h.type == PK_CHAT) on_chat(&h, b, bl);
+          else if (h.type == PK_SHARE) on_share(&h, b, bl);
           else on_loan_call(&h, b, bl);
         } else if (g_mode == MODE_HOST) {
           Slot *s = slot_by_id(sh.to);
