@@ -488,3 +488,9 @@ them, so a later milestone will find them by matching code patterns instead.
 3½. **Playing together** (working): room codes through the relay, joining from the
    panel, chat, the record book and odds, the Paddock entry, the double-click launcher.
 4. Optional: ranch visits.
+
+## License
+
+The mod's own code is under the MIT License (see `LICENSE`). It covers only this
+repository: Horsey Game itself, its binary and its art belong to its makers and
+are not included or licensed here. You need your own copy of the game.
